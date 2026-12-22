@@ -82,6 +82,7 @@ const MenuEntry Menu[] = {
 #ifndef __APPLE__
 { 1, N_("Con&figuration..."),           Command::CONFIGURATION,    0,       KN, mEdit  },
 #endif
+{ 1, N_("&AI Assistant..."),            Command::AI_ASSISTANT,     0,       KN, mEdit  },
 
 { 0, N_("&View"),                       Command::NONE,             0,       KN, mView  },
 { 1, N_("Zoom &In"),                    Command::ZOOM_IN,          '+',     KN, mView  },
@@ -1349,6 +1350,11 @@ void GraphicsWindow::MenuEdit(Command id) {
             break;
         case Command::CONFIGURATION:
             SS.TW.GoToScreen(TextWindow::Screen::CONFIGURATION);
+            SS.GW.ForceTextWindowShown();
+            SS.ScheduleShowTW();
+            break;
+        case Command::AI_ASSISTANT:
+            SS.TW.GoToScreen(TextWindow::Screen::AI_ASSISTANT);
             SS.GW.ForceTextWindowShown();
             SS.ScheduleShowTW();
             break;

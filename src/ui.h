@@ -136,6 +136,7 @@ enum class Command : uint32_t {
     EDIT_LINE_STYLES,
     VIEW_PROJECTION,
     CONFIGURATION,
+    AI_ASSISTANT,
     // Request
     SEL_WORKPLANE,
     FREE_IN_3D,
@@ -312,7 +313,8 @@ public:
         STYLE_INFO          = 6,
         PASTE_TRANSFORMED   = 7,
         EDIT_VIEW           = 8,
-        TANGENT_ARC         = 9
+        TANGENT_ARC         = 9,
+        AI_ASSISTANT        = 10
     };
     typedef struct {
         Screen  screen;
@@ -363,6 +365,10 @@ public:
         FIND_CONSTRAINT_TIMEOUT = 119,
         EXPLODE_DISTANCE      = 120,
         ANIMATION_SPEED       = 121,
+        // For the AI assistant screen
+        AI_ENDPOINT           = 900,
+        AI_API_KEY            = 901,
+        AI_MODEL              = 902,
         // For TTF text
         TTF_TEXT              = 300,
         // For the step dimension screen
@@ -438,6 +444,7 @@ public:
     void ShowPasteTransformed();
     void ShowEditView();
     void ShowTangentArc();
+    void ShowAiAssistant();
     // Special screen, based on selection
     void DescribeSelection();
 
@@ -574,6 +581,7 @@ public:
     bool EditControlDoneForConfiguration(const std::string &s);
     bool EditControlDoneForPaste(const std::string &s);
     bool EditControlDoneForView(const std::string &s);
+    bool EditControlDoneForAi(const std::string &s);
     void EditControlDone(std::string s);
 };
 

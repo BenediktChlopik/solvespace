@@ -154,6 +154,7 @@ if(ENABLE_GUI OR ENABLE_CLI)
         ttf.cpp
         undoredo.cpp
         view.cpp
+        aigui.cpp
         platform/platform.cpp
         platform/gui.cpp
         render/render.cpp
@@ -173,6 +174,8 @@ if(ENABLE_GUI OR ENABLE_CLI)
         ${CMAKE_CURRENT_BINARY_DIR})
     target_link_libraries(solvespace-core PRIVATE slvs-solver)
     target_link_libraries(solvespace-core PUBLIC slvs_deps)
+    find_package(Threads REQUIRED)
+    target_link_libraries(solvespace-core PRIVATE Threads::Threads)
 
     # solvespace translations
 

@@ -1333,6 +1333,7 @@ void TextWindow::EditControlDone(std::string s) {
             if(EditControlDoneForConfiguration(s))  cnt++;
             if(EditControlDoneForPaste(s))          cnt++;
             if(EditControlDoneForView(s))           cnt++;
+            if(EditControlDoneForAi(s))             cnt++;
             ssassert(cnt == 1, "Expected exactly one parameter to be edited");
             break;
         }
