@@ -26,7 +26,17 @@ struct AiOptions {
     int         retries     = 3;   // correction rounds after solver errors
     int         timeoutSec  = 300;
     std::string dumpJson;          // if set, write the accepted JSON here
+    std::string promptFile;        // optional prompt override (see AiLoadPrompt)
 };
+
+// A system prompt plus worked examples. Written by tools/dspy/export_prompt.py:
+//   {"system": "...", "demos": [{"description", "current_sketch", "sketch_json"}]}
+struct AiPrompt {
+    struct Demo { std::string description, currentSketch, sketchJson; };
+    std::string       system;
+    std::vector<Demo> demos;
+};
+bool AiLoadPrompt(const std::string &path, AiPrompt *out, std::string *err);
 
 // Facts about the last build, for tools that score or log results.
 struct AiReport {
@@ -56,7 +66,10 @@ bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath);
 
 struct AiChatMessage { std::string role, content; };
 
-std::vector<AiChatMessage> AiInitialMessages(const std::string &prompt);
+// Messages for a first request. currentSketch (JSON) is empty when creating something new.
+std::vector<AiChatMessage> AiInitialMessages(const std::string &description,
+                                             const std::string &currentSketch = "",
+                                             const AiPrompt *prompt = nullptr);
 void AiAddCorrection(std::vector<AiChatMessage> *msgs, const std::string &reply,
                      const std::string &report);
 

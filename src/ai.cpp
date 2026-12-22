@@ -873,7 +873,16 @@ bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath) 
 }
 
 bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &outPath) {
-    std::vector<ChatMsg> msgs = {{"system", SYSTEM_PROMPT}, {"user", prompt}};
+    AiPrompt pr;
+    if(!opt.promptFile.empty()) {
+        std::string perr;
+        if(!AiLoadPrompt(opt.promptFile, &pr, &perr)) {
+            fprintf(stderr, "[ai] %s\n", perr.c_str());
+            return false;
+        }
+    }
+    std::vector<ChatMsg> msgs;
+    for(const AiChatMessage &m : AiInitialMessages(prompt, "", &pr)) msgs.push_back({m.role, m.content});
     std::string softJson;
     SS.Init();
 
@@ -931,6 +940,7 @@ bool AiCommand(const std::vector<std::string> &args) {
         else if(a == "--dump-json") opt.dumpJson = need(i);
         else if(a == "--from-json") fromJson = need(i);
         else if(a == "--report-json") reportJson = need(i);
+        else if(a == "--prompt-file") opt.promptFile = need(i);
         else { fprintf(stderr, "Unrecognized option '%s'.\n", a.c_str()); return false; }
     }
     if(out.empty()) { fprintf(stderr, "ai-sketch: --output <file.slvs> is required.\n"); return false; }
@@ -951,8 +961,55 @@ bool AiCommand(const std::vector<std::string> &args) {
 //-----------------------------------------------------------------------------
 // Helpers for the GUI (aigui.cpp)
 //-----------------------------------------------------------------------------
-std::vector<AiChatMessage> AiInitialMessages(const std::string &prompt) {
-    return {{"system", SYSTEM_PROMPT}, {"user", prompt}};
+// One user turn. The same layout is used by tools/dspy, so that a prompt optimized
+// there is seen by the model exactly as it was during optimization.
+static std::string UserTurn(const std::string &description, const std::string &currentSketch) {
+    return "description: " + description + "\ncurrent_sketch: " +
+           (currentSketch.empty() ? std::string("none") : currentSketch);
+}
+
+std::vector<AiChatMessage> AiInitialMessages(const std::string &description,
+                                             const std::string &currentSketch,
+                                             const AiPrompt *prompt) {
+    std::vector<AiChatMessage> m;
+    m.push_back({"system", (prompt && !prompt->system.empty()) ? prompt->system
+                                                               : std::string(SYSTEM_PROMPT)});
+    if(prompt) {
+        for(const AiPrompt::Demo &d : prompt->demos) {
+            m.push_back({"user", UserTurn(d.description, d.currentSketch)});
+            m.push_back({"assistant", d.sketchJson});
+        }
+    }
+    m.push_back({"user", UserTurn(description, currentSketch)});
+    return m;
+}
+
+bool AiLoadPrompt(const std::string &path, AiPrompt *out, std::string *err) {
+    std::string text;
+    if(!ReadTextFile(path, &text)) { *err = "Cannot read prompt file '" + path + "'"; return false; }
+    Json j; std::string perr;
+    if(!JsonParser(text).Parse(&j, &perr) || j.t != Json::OBJ) {
+        *err = "Prompt file '" + path + "' is not a JSON object" + (perr.empty() ? "" : ": " + perr);
+        return false;
+    }
+    AiPrompt p;
+    const Json *sys = j.Get("system");
+    if(!sys || sys->t != Json::STR || sys->s.empty()) {
+        *err = "Prompt file needs a non-empty \"system\" string."; return false;
+    }
+    p.system = sys->s;
+    if(const Json *demos = j.Get("demos")) {
+        if(demos->t != Json::ARR) { *err = "\"demos\" must be an array."; return false; }
+        for(const Json &d : demos->a) {
+            const Json *de = d.Get("description"), *cs = d.Get("current_sketch"), *sj = d.Get("sketch_json");
+            if(d.t != Json::OBJ || !de || de->t != Json::STR || !sj || sj->t != Json::STR) {
+                *err = "Each demo needs \"description\" and \"sketch_json\" strings."; return false;
+            }
+            p.demos.push_back({de->s, (cs && cs->t == Json::STR && cs->s != "none") ? cs->s : "", sj->s});
+        }
+    }
+    *out = p;
+    return true;
 }
 
 void AiAddCorrection(std::vector<AiChatMessage> *msgs, const std::string &reply,
