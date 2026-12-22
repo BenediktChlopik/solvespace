@@ -20,6 +20,14 @@
 #include <map>
 #include <sstream>
 
+#ifndef _WIN32
+#   include <netdb.h>
+#   include <sys/socket.h>
+#   include <sys/time.h>
+#   include <sys/types.h>
+#   include <unistd.h>
+#endif
+
 namespace SolveSpace {
 
 //-----------------------------------------------------------------------------
@@ -143,12 +151,232 @@ private:
     }
 };
 
+std::string JsonEscape(const std::string &s) {
+    std::string r = "\"";
+    for(unsigned char c : s) {
+        switch(c) {
+            case '"':  r += "\\\""; break;
+            case '\\': r += "\\\\"; break;
+            case '\n': r += "\\n";  break;
+            case '\r': r += "\\r";  break;
+            case '\t': r += "\\t";  break;
+            default:
+                if(c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); r += b; }
+                else r.push_back((char)c);
+        }
+    }
+    return r + "\"";
+}
+
 // LLMs like to wrap JSON in ```json fences or add prose; take the outermost {...}.
 std::string ExtractJson(const std::string &text) {
     size_t a = text.find('{'), b = text.rfind('}');
     if(a == std::string::npos || b == std::string::npos || b < a) return text;
     return text.substr(a, b - a + 1);
 }
+
+//-----------------------------------------------------------------------------
+// Tiny HTTP/1.1 client (plain http only: the LLM server is local)
+//-----------------------------------------------------------------------------
+#ifndef _WIN32
+bool HttpRequest(const char *method, const std::string &apiKey,
+                 const std::string &endpoint, std::string path, const std::string &body,
+                 int timeoutSec, std::string *respBody, std::string *err) {
+    std::string url = endpoint;
+    if(url.compare(0, 7, "http://") == 0) url = url.substr(7);
+    else if(url.compare(0, 8, "https://") == 0) {
+        *err = "https endpoints are not supported (use a local http server)";
+        return false;
+    }
+    std::string prefix;
+    size_t slash = url.find('/');
+    if(slash != std::string::npos) { prefix = url.substr(slash); url = url.substr(0, slash); }
+    while(!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+    // Accept an OpenAI-style base URL such as http://host:8080/v1 as well.
+    if(prefix.size() >= 3 && prefix.compare(prefix.size() - 3, 3, "/v1") == 0 &&
+       path.compare(0, 4, "/v1/") == 0) {
+        prefix.resize(prefix.size() - 3);
+    }
+    std::string host = url, port = "80";
+    size_t colon = url.rfind(':');
+    if(colon != std::string::npos) { host = url.substr(0, colon); port = url.substr(colon + 1); }
+
+    struct addrinfo hints = {}, *res = nullptr;
+    hints.ai_socktype = SOCK_STREAM;
+    if(getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
+        *err = "cannot resolve " + host;
+        return false;
+    }
+    int fd = -1;
+    for(struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if(fd < 0) continue;
+        if(connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        close(fd); fd = -1;
+    }
+    freeaddrinfo(res);
+    if(fd < 0) { *err = "cannot connect to " + endpoint + " (is the LLM server running?)"; return false; }
+
+    struct timeval tv = {};
+    tv.tv_sec = timeoutSec;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+    std::ostringstream rq;
+    rq << method << " " << prefix << path << " HTTP/1.1\r\n"
+       << "Host: " << host << ":" << port << "\r\n"
+       << "Accept: application/json\r\n";
+    if(!apiKey.empty()) rq << "Authorization: Bearer " << apiKey << "\r\n";
+    if(body.empty() && !strcmp(method, "GET")) {
+        rq << "Connection: close\r\n\r\n";
+    } else {
+        rq << "Content-Type: application/json\r\n"
+           << "Content-Length: " << body.size() << "\r\n"
+           << "Connection: close\r\n\r\n" << body;
+    }
+    std::string out = rq.str();
+    for(size_t sent = 0; sent < out.size();) {
+        ssize_t n = send(fd, out.data() + sent, out.size() - sent, 0);
+        if(n <= 0) { close(fd); *err = "send failed"; return false; }
+        sent += (size_t)n;
+    }
+
+    std::string raw;
+    char buf[8192];
+    for(;;) {
+        ssize_t n = recv(fd, buf, sizeof buf, 0);
+        if(n < 0) { close(fd); *err = "timeout/receive error while waiting for the LLM"; return false; }
+        if(n == 0) break;
+        raw.append(buf, (size_t)n);
+    }
+    close(fd);
+
+    size_t hdrEnd = raw.find("\r\n\r\n");
+    if(hdrEnd == std::string::npos) { *err = "malformed HTTP response"; return false; }
+    std::string head = raw.substr(0, hdrEnd), data = raw.substr(hdrEnd + 4);
+    int status = 0;
+    sscanf(head.c_str(), "HTTP/%*s %d", &status);
+
+    std::string lhead = head;
+    for(char &c : lhead) c = (char)tolower((unsigned char)c);
+    if(lhead.find("transfer-encoding: chunked") != std::string::npos) {
+        std::string dec;
+        size_t pos = 0;
+        while(pos < data.size()) {
+            size_t eol = data.find("\r\n", pos);
+            if(eol == std::string::npos) break;
+            size_t len = strtoul(data.substr(pos, eol - pos).c_str(), nullptr, 16);
+            if(len == 0) break;
+            pos = eol + 2;
+            if(pos + len > data.size()) len = data.size() - pos;
+            dec.append(data, pos, len);
+            pos += len + 2;
+        }
+        data = dec;
+    }
+    if(status != 200) {
+        *err = "LLM server returned HTTP " + std::to_string(status) + ": " + data.substr(0, 300);
+        return false;
+    }
+    *respBody = data;
+    return true;
+}
+#else
+bool HttpRequest(const char *, const std::string &, const std::string &, std::string,
+                 const std::string &, int, std::string *, std::string *err) {
+    *err = "the LLM HTTP client is not implemented on Windows in this patch; "
+           "use --from-json instead";
+    return false;
+}
+#endif
+
+struct ChatMsg { std::string role, content; };
+
+bool LlmChat(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::string *content,
+             std::string *err) {
+    std::ostringstream b;
+    b << "{\"model\":" << JsonEscape(opt.model) << ",\"stream\":false,\"messages\":[";
+    for(size_t i = 0; i < msgs.size(); i++) {
+        if(i) b << ",";
+        b << "{\"role\":" << JsonEscape(msgs[i].role) << ",\"content\":"
+          << JsonEscape(msgs[i].content) << "}";
+    }
+    b << "]";
+    bool ollama = (opt.api != "openai");
+    if(ollama) b << ",\"format\":\"json\",\"options\":{\"temperature\":" << opt.temperature << "}";
+    else       b << ",\"temperature\":" << opt.temperature
+                 << ",\"response_format\":{\"type\":\"json_object\"}";
+    b << "}";
+
+    std::string resp;
+    if(!HttpRequest("POST", opt.apiKey, opt.endpoint,
+                    ollama ? "/api/chat" : "/v1/chat/completions", b.str(),
+                    opt.timeoutSec, &resp, err)) return false;
+
+    Json j; std::string perr;
+    if(!JsonParser(resp).Parse(&j, &perr)) { *err = "bad LLM response: " + perr; return false; }
+    const Json *m = nullptr;
+    if(ollama) m = j.Get("message");
+    else if(const Json *ch = j.Get("choices")) { if(ch->t == Json::ARR && !ch->a.empty()) m = ch->a[0].Get("message"); }
+    const Json *c = m ? m->Get("content") : nullptr;
+    if(!c || c->t != Json::STR) { *err = "LLM response has no message content"; return false; }
+    *content = c->s;
+    return true;
+}
+
+const char *SYSTEM_PROMPT = R"(You are a CAD assistant for SolveSpace. You describe ONE 2D sketch on the XY plane and optionally ONE extrusion of it. Answer with a single JSON object and nothing else.
+
+Units: millimetres, degrees. Coordinates are [x, y]. ORIGIN is the point [0,0].
+
+Schema:
+{
+  "entities": [
+    {"id":"R1","type":"rectangle","p1":[x,y],"p2":[x,y]},       // corners p1=lower-left, p2=upper-right
+    {"id":"L1","type":"line","p1":[x,y],"p2":[x,y]},
+    {"id":"C1","type":"circle","center":[x,y],"r":number},
+    {"id":"A1","type":"arc","center":[x,y],"p1":[x,y],"p2":[x,y]}, // counter-clockwise from p1 to p2
+    any entity may have "construction": true
+  ],
+  "constraints": [
+    {"type":"coincident","a":REF,"b":REF},          // two points, or point + line/circle/arc
+    {"type":"horizontal","a":"L1"}, {"type":"vertical","a":"L1"},   // or with a and b = two points
+    {"type":"parallel","a":"L1","b":"L2"}, {"type":"perpendicular","a":"L1","b":"L2"},
+    {"type":"equal","a":"L1","b":"L2"},             // equal length (lines) or equal radius (circles/arcs)
+    {"type":"distance","a":POINT,"b":POINT,"value":n},  // straight-line distance; or a = a line (its length)
+    {"type":"distance_x","a":POINT,"b":POINT,"value":n}, // b.x - a.x = n (signed, may be negative)
+    {"type":"distance_y","a":POINT,"b":POINT,"value":n}, // b.y - a.y = n (signed, may be negative)
+    {"type":"diameter","a":"C1","value":n}, {"type":"radius","a":"C1","value":n},
+    {"type":"angle","a":"L1","b":"L2","value":degrees},
+    {"type":"midpoint","a":POINT,"b":"L1"},
+    {"type":"fix","a":POINT}
+  ],
+  "extrude": {"depth": n, "symmetric": false}      // optional; omit for a pure 2D sketch
+}
+
+References (REF): an entity id ("L1"), or a point: "L1.p1" "L1.p2" (line ends), "C1.c" (circle/arc center), "A1.p1" "A1.p2" (arc ends),
+"R1.p1" (lower-left), "R1.p2" (lower-right), "R1.p3" (upper-right), "R1.p4" (upper-left), "ORIGIN".
+Rectangle sides are "R1.bottom", "R1.right", "R1.top", "R1.left" (lines).
+
+Rules:
+- The coordinates you give are only starting values; the constraints define the real geometry. Every dimension MUST be given as a constraint.
+- Fully constrain the sketch: position it (e.g. coincident R1.p1 with ORIGIN, or fix a point), then give every size and position.
+- A rectangle already contains its 4 coincident, horizontal and vertical constraints. Give its width/height with "distance" on R1.p1/R1.p2 and R1.p2/R1.p3.
+- Circles lying inside a closed outer contour become holes when extruded. Contours must not overlap or cross.
+- Position every circle/arc center with "distance_x" and "distance_y" from a known point (e.g. a rectangle corner), then size it with "diameter" or "radius".
+
+Example for "plate 80x50 mm, 5 mm thick, 4 holes dia 4 mm, 6 mm from the edges":
+{"entities":[{"id":"R1","type":"rectangle","p1":[0,0],"p2":[80,50]},
+ {"id":"H1","type":"circle","center":[6,6],"r":2},{"id":"H2","type":"circle","center":[74,6],"r":2},
+ {"id":"H3","type":"circle","center":[74,44],"r":2},{"id":"H4","type":"circle","center":[6,44],"r":2}],
+ "constraints":[
+ {"type":"coincident","a":"R1.p1","b":"ORIGIN"},
+ {"type":"distance","a":"R1.p1","b":"R1.p2","value":80},
+ {"type":"distance","a":"R1.p2","b":"R1.p3","value":50},
+ {"type":"distance_x","a":"R1.p1","b":"H1.c","value":6},{"type":"distance_y","a":"R1.p1","b":"H1.c","value":6},{"type":"diameter","a":"H1","value":4},
+ {"type":"distance_x","a":"R1.p2","b":"H2.c","value":-6},{"type":"distance_y","a":"R1.p2","b":"H2.c","value":6},{"type":"diameter","a":"H2","value":4},
+ {"type":"distance_x","a":"R1.p3","b":"H3.c","value":-6},{"type":"distance_y","a":"R1.p3","b":"H3.c","value":-6},{"type":"diameter","a":"H3","value":4},
+ {"type":"distance_x","a":"R1.p4","b":"H4.c","value":6},{"type":"distance_y","a":"R1.p4","b":"H4.c","value":-6},{"type":"diameter","a":"H4","value":4}],
+ "extrude":{"depth":5}}
+)";
 
 //-----------------------------------------------------------------------------
 // JSON -> SolveSpace model
@@ -603,17 +831,74 @@ bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath) 
     return Save(outPath);
 }
 
+bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &outPath) {
+    std::vector<ChatMsg> msgs = {{"system", SYSTEM_PROMPT}, {"user", prompt}};
+    std::string softJson;
+    SS.Init();
+
+    for(int attempt = 0; attempt <= opt.retries; attempt++) {
+        std::string reply, err, report;
+        fprintf(stderr, "[ai] asking %s (%s), attempt %d/%d ...\n", opt.model.c_str(),
+                opt.endpoint.c_str(), attempt + 1, opt.retries + 1);
+        if(!LlmChat(opt, msgs, &reply, &err)) {
+            fprintf(stderr, "[ai] error: %s\n", err.c_str());
+            return false;
+        }
+        std::string json = ExtractJson(reply);
+        Status st = BuildFromText(json, &report);
+        fprintf(stderr, "[ai] %s\n", report.c_str());
+
+        if(st == Status::OK || (st == Status::SOFT && attempt == opt.retries)) {
+            if(!opt.dumpJson.empty()) { std::ofstream(opt.dumpJson) << json << "\n"; }
+            return Save(outPath);
+        }
+        if(st == Status::SOFT) softJson = json;
+        msgs.push_back({"assistant", reply});
+        msgs.push_back({"user", "The previous answer was rejected:\n" + report +
+                                "\nReturn the full corrected JSON object only."});
+    }
+    if(!softJson.empty()) {
+        std::string report;
+        fprintf(stderr, "[ai] giving up on a perfect result; saving the last usable attempt.\n");
+        BuildFromText(softJson, &report);
+        if(!opt.dumpJson.empty()) { std::ofstream(opt.dumpJson) << softJson << "\n"; }
+        return Save(outPath);
+    }
+    fprintf(stderr, "[ai] no valid model after %d attempts; nothing written.\n", opt.retries + 1);
+    return false;
+}
+
 bool AiCommand(const std::vector<std::string> &args) {
-    std::string out, fromJson;
+    AiOptions opt;
+    std::string prompt, out, fromJson;
+    auto need = [&](size_t &i) -> const std::string & {
+        static const std::string empty;
+        if(i + 1 >= args.size()) { fprintf(stderr, "Missing value for %s\n", args[i].c_str()); return empty; }
+        return args[++i];
+    };
     for(size_t i = 2; i < args.size(); i++) {
         const std::string &a = args[i];
-        if((a == "--output" || a == "-o") && i + 1 < args.size()) out = args[++i];
-        else if(a == "--from-json" && i + 1 < args.size()) fromJson = args[++i];
+        if(a == "--prompt" || a == "-p") prompt = need(i);
+        else if(a == "--output" || a == "-o") out = need(i);
+        else if(a == "--model") opt.model = need(i);
+        else if(a == "--endpoint") opt.endpoint = need(i);
+        else if(a == "--api-key") opt.apiKey = need(i);
+        else if(a == "--api") opt.api = need(i);
+        else if(a == "--temperature") opt.temperature = atof(need(i).c_str());
+        else if(a == "--retries") opt.retries = atoi(need(i).c_str());
+        else if(a == "--timeout") opt.timeoutSec = atoi(need(i).c_str());
+        else if(a == "--dump-json") opt.dumpJson = need(i);
+        else if(a == "--from-json") fromJson = need(i);
         else { fprintf(stderr, "Unrecognized option '%s'.\n", a.c_str()); return false; }
     }
     if(out.empty()) { fprintf(stderr, "ai-sketch: --output <file.slvs> is required.\n"); return false; }
-    if(fromJson.empty()) { fprintf(stderr, "ai-sketch: --from-json <file.json> is required.\n"); return false; }
-    return AiRunFromJsonFile(fromJson, out);
+    if(!fromJson.empty()) return AiRunFromJsonFile(fromJson, out);
+    if(prompt.empty()) { fprintf(stderr, "ai-sketch: --prompt \"<description>\" is required.\n"); return false; }
+    if(opt.api != "ollama" && opt.api != "openai") {
+        fprintf(stderr, "ai-sketch: --api must be 'ollama' or 'openai'.\n"); return false;
+    }
+    if(opt.retries < 0 || opt.retries > 10) opt.retries = 3;
+    return AiRun(prompt, opt, out);
 }
 
 } // namespace SolveSpace

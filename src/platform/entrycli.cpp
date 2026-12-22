@@ -58,10 +58,19 @@ Commands:
         Reloads all imported files, regenerates the sketch, and saves it.
         Note that, although this is not an export command, it uses absolute
         chord tolerance, and can be used to prepare assemblies for export.
+    ai-sketch --prompt "<description>" --output <file.slvs>
+              [--model <name>] [--endpoint <url>] [--api-key <key>]
+              [--api ollama|openai]
+              [--temperature <t>] [--retries <n>] [--timeout <sec>]
+              [--dump-json <file>]
     ai-sketch --from-json <file.json> --output <file.slvs>
-        Experimental. Builds a 2d sketch with constraints and an optional
-        extrusion from a JSON description with SolveSpace's own solver and
-        saves a regular .slvs file.
+        Experimental. Asks a locally running LLM (Ollama at
+        http://127.0.0.1:11434 by default, or any OpenAI-compatible server
+        such as llama.cpp with --api openai) for a 2d sketch with constraints
+        and an optional extrusion, builds it with SolveSpace's own solver and
+        saves a regular .slvs file. Solver errors are fed back to the model
+        for up to --retries corrections. With --from-json the model is not
+        contacted and the given JSON description is used instead.
 )");
 
     auto FormatListFromFileFilters = [](const std::vector<Platform::FileFilter> &filters) {

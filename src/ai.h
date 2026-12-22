@@ -17,10 +17,24 @@
 
 namespace SolveSpace {
 
+struct AiOptions {
+    std::string endpoint = "http://127.0.0.1:11434"; // Ollama default
+    std::string api      = "ollama";                 // "ollama" or "openai"
+    std::string model    = "qwen2.5-coder:7b";
+    std::string apiKey;                              // optional bearer token
+    double      temperature = 0.1;
+    int         retries     = 3;   // correction rounds after solver errors
+    int         timeoutSec  = 300;
+    std::string dumpJson;          // if set, write the accepted JSON here
+};
+
 // Builds the model described by `json` into a fresh SS/SK state. Returns true
 // if the sketch solved without errors. `report` receives a human/LLM readable
 // description of the problem (on failure) or a short summary (on success).
 bool AiBuildFromJson(const std::string &json, std::string *report);
+
+// Full pipeline: prompt -> LLM -> JSON -> model -> `outPath` (.slvs).
+bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &outPath);
 
 // Same, but with JSON supplied by the caller (no network). Used for replaying
 // and for testing.
