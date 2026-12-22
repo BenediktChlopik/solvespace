@@ -369,6 +369,9 @@ public:
         AI_ENDPOINT           = 900,
         AI_API_KEY            = 901,
         AI_MODEL              = 902,
+        AI_TEMPERATURE        = 903,
+        AI_RETRIES            = 904,
+        AI_PROMPT             = 905,
         // For TTF text
         TTF_TEXT              = 300,
         // For the step dimension screen
