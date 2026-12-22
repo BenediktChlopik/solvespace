@@ -8,6 +8,7 @@
 #include <string>
 
 #include "solvespace.h"
+#include "ai.h"
 #include "config.h"
 
 using namespace SolveSpace;
@@ -57,6 +58,10 @@ Commands:
         Reloads all imported files, regenerates the sketch, and saves it.
         Note that, although this is not an export command, it uses absolute
         chord tolerance, and can be used to prepare assemblies for export.
+    ai-sketch --from-json <file.json> --output <file.slvs>
+        Experimental. Builds a 2d sketch with constraints and an optional
+        extrusion from a JSON description with SolveSpace's own solver and
+        saves a regular .slvs file.
 )");
 
     auto FormatListFromFileFilters = [](const std::vector<Platform::FileFilter> &filters) {
@@ -389,6 +394,10 @@ int main(int argc, char **argv) {
     if(args.size() == 1) {
         ShowUsage(args[0]);
         return 0;
+    }
+
+    if(args[1] == "ai-sketch") {
+        return AiCommand(args) ? 0 : 1;
     }
 
     if(!RunCommand(args)) {

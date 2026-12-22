@@ -1,0 +1,34 @@
+//-----------------------------------------------------------------------------
+// SPDX-License-Identifier: Unlicense
+// This file is released into the public domain, see UNLICENSE-ai.txt.
+//
+// Experimental: build a sketch (+ extrusion) from a text prompt using a locally
+// running LLM (Ollama or any OpenAI-compatible server such as llama.cpp).
+//
+// The LLM only emits a small JSON description of a 2d sketch (entities and
+// constraints) and an optional extrusion. The 3d solid is made by SolveSpace's
+// own extrude group, so the result stays fully parametric and editable.
+//-----------------------------------------------------------------------------
+#ifndef SOLVESPACE_AI_H
+#define SOLVESPACE_AI_H
+
+#include <string>
+#include <vector>
+
+namespace SolveSpace {
+
+// Builds the model described by `json` into a fresh SS/SK state. Returns true
+// if the sketch solved without errors. `report` receives a human/LLM readable
+// description of the problem (on failure) or a short summary (on success).
+bool AiBuildFromJson(const std::string &json, std::string *report);
+
+// Same, but with JSON supplied by the caller (no network). Used for replaying
+// and for testing.
+bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath);
+
+// Entry point for `solvespace-cli ai-sketch ...`
+bool AiCommand(const std::vector<std::string> &args);
+
+}
+
+#endif

@@ -120,6 +120,7 @@ if(ENABLE_GUI OR ENABLE_CLI)
         render/render.h
         srf/surface.h
 
+        ai.cpp
         bsp.cpp
         clipboard.cpp
         confscreen.cpp
