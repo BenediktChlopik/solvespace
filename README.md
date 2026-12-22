@@ -44,9 +44,9 @@ What is in the `ai-assistant` branch:
   Edit -> Undo). Documents with anything the JSON cannot express (splines, other
   groups, ...) are refused rather than damaged. From the command line:
   `solvespace-cli ai-sketch --edit part.slvs -p "make it 10 mm wider" -o part2.slvs`.
-* **Optimizable prompt**: `--prompt-file` / the window's prompt-file setting load
-  a system prompt plus examples; [`tools/dspy`](tools/dspy) optimizes them with
-  DSPy against your own model, scored by the real solver.
+* **Custom prompt**: the built-in system prompt works for new parts and for
+  changes; `--prompt-file` / the window's prompt-file setting replace it with
+  your own `{"system": "...", "demos": [...]}` JSON file.
 * **Solver feedback loop**: if the sketch is under-constrained, contradictory
   or has an open contour, the solver's report is sent back to the model for
   a configurable number of correction rounds.

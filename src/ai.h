@@ -29,7 +29,7 @@ struct AiOptions {
     std::string promptFile;        // optional prompt override (see AiLoadPrompt)
 };
 
-// A system prompt plus worked examples. Written by tools/dspy/export_prompt.py:
+// A replacement system prompt plus worked examples (--prompt-file), as JSON:
 //   {"system": "...", "demos": [{"description", "current_sketch", "sketch_json"}]}
 struct AiPrompt {
     struct Demo { std::string description, currentSketch, sketchJson; };

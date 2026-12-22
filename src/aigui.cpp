@@ -38,7 +38,7 @@ struct AiGuiState {
     AiOptions opt;
     std::string prompt;
     bool editMode = true;              // change the current sketch instead of starting a new one
-    std::string promptFile;            // optional optimized prompt, see tools/dspy
+    std::string promptFile;            // optional replacement prompt (JSON file)
     AiPrompt promptData;
     bool havePromptData = false;
     int undoCountAfter = -1;           // SS.undo.cnt right after the last AI edit; -1 = none
