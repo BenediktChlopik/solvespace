@@ -37,6 +37,11 @@ struct AiGuiState {
     bool loaded = false;
     AiOptions opt;
     std::string prompt;
+    bool editMode = true;              // change the current sketch instead of starting a new one
+    std::string promptFile;            // optional optimized prompt, see tools/dspy
+    AiPrompt promptData;
+    bool havePromptData = false;
+    int undoCountAfter = -1;           // SS.undo.cnt right after the last AI edit; -1 = none
     std::string status = "idle";
     std::vector<std::string> models;
 
@@ -50,7 +55,8 @@ AiGuiState G;
 
 const char *KEY_ENDPOINT = "AiEndpoint", *KEY_API = "AiApi", *KEY_MODEL = "AiModel",
            *KEY_KEY = "AiApiKey", *KEY_TEMP = "AiTemperature", *KEY_RETRIES = "AiRetries",
-           *KEY_PROMPT = "AiPrompt";
+           *KEY_PROMPT = "AiPrompt", *KEY_EDITMODE = "AiEditMode",
+           *KEY_PROMPTFILE = "AiPromptFile";
 
 void Load() {
     if(G.loaded) return;
@@ -64,6 +70,8 @@ void Load() {
     G.opt.retries     = (int)s->ThawInt(KEY_RETRIES, 3);
     G.opt.timeoutSec  = 120;
     G.prompt          = s->ThawString(KEY_PROMPT, "");
+    G.editMode        = s->ThawInt(KEY_EDITMODE, 1) != 0;
+    G.promptFile      = s->ThawString(KEY_PROMPTFILE, "");
     if(G.opt.api != "ollama") G.opt.api = "openai";
 }
 
@@ -76,6 +84,8 @@ void Save() {
     s->FreezeFloat(KEY_TEMP, G.opt.temperature);
     s->FreezeInt(KEY_RETRIES, (uint32_t)G.opt.retries);
     s->FreezeString(KEY_PROMPT, G.prompt);
+    s->FreezeInt(KEY_EDITMODE, G.editMode ? 1 : 0);
+    s->FreezeString(KEY_PROMPTFILE, G.promptFile);
 }
 
 bool Busy() { return G.job != nullptr; }
@@ -136,11 +146,21 @@ void AiGuiPoll() {
         return;
     }
     std::string report, json;
-    int r = AiBuildDocument(job->reply, &report, &json);   // replaces the document
+    // In edit mode the current sketch is rewritten in place as one undo step; a hard
+    // failure restores the document by itself.
+    int r = AiBuildDocument(job->reply, &report, &json, G.editMode);
     SS.GW.ClearSuper();
+    if(G.editMode && r == 1 && G.attempt < G.opt.retries) {
+        // Usable but incomplete, and another round is coming: take this attempt back.
+        SS.UndoUndo();
+        SS.UndoClearStack(&SS.redo);
+        SS.UndoEnableMenus();
+        SS.GW.ClearSuper();
+    }
     if(r == 0 || (r == 1 && G.attempt >= G.opt.retries)) {
         G.status = report;
-        GraphicsWindow::MenuView(Command::ZOOM_TO_FIT);
+        if(G.editMode) G.undoCountAfter = SS.undo.cnt;
+        else GraphicsWindow::MenuView(Command::ZOOM_TO_FIT);
         SS.unsaved = true;
     } else if(G.attempt < G.opt.retries) {
         G.attempt++;
@@ -188,14 +208,46 @@ void ScreenRefreshModels(int, uint32_t) {
     StartJob(job);
 }
 
+void ScreenToggleMode(int, uint32_t) {
+    G.editMode = !G.editMode;
+    Save();
+}
+
+void ScreenPromptFile(int, uint32_t) { Edit(TextWindow::Edit::AI_PROMPT_FILE, G.promptFile); }
+
+void ScreenUndoAi(int, uint32_t) {
+    if(Busy() || G.undoCountAfter < 0 || SS.undo.cnt != G.undoCountAfter) return;
+    G.undoCountAfter = -1;
+    SS.GW.ClearSuper();
+    SS.UndoUndo();
+    SS.GW.EnsureValidActives();
+    SS.GenerateAll(SolveSpaceUI::Generate::ALL);
+    G.status = "AI change undone";
+}
+
 void ScreenGenerate(int, uint32_t) {
     if(Busy()) return;
     if(G.prompt.empty()) { G.status = "enter a description first"; return; }
     if(G.opt.model.empty()) { G.status = "select a model first"; return; }
-    // The generated model replaces the current document, like File -> New.
-    if(!SS.OkayToStartNewFile()) return;
-    SS.saveFile.Clear();
-    G.msgs    = AiInitialMessages(G.prompt);
+
+    G.havePromptData = false;
+    if(!G.promptFile.empty()) {
+        std::string err;
+        if(!AiLoadPrompt(G.promptFile, &G.promptData, &err)) { G.status = err; return; }
+        G.havePromptData = true;
+    }
+    std::string current;
+    if(G.editMode) {
+        // Describe the current sketch to the model, so that "10 mm wider" can work.
+        std::string why;
+        if(!AiExportSketch(&current, &why)) { G.status = why; return; }
+    } else {
+        // The generated model replaces the current document, like File -> New.
+        if(!SS.OkayToStartNewFile()) return;
+        SS.saveFile.Clear();
+    }
+    G.undoCountAfter = -1;
+    G.msgs    = AiInitialMessages(G.prompt, current, G.havePromptData ? &G.promptData : nullptr);
     G.attempt = 0;
     StartChat();
 }
@@ -261,13 +313,25 @@ void TextWindow::ShowAiAssistant() {
            &ScreenRetries);
 
     Printf(false, "");
-    Printf(false, "%Ft describe the part%E");
+    Printf(false, "%Ft mode%E");
+    Printf(false, "%Bd   %s %Fl%Ll%f[switch]%E",
+           G.editMode ? "change the current sketch" : "start a new document", &ScreenToggleMode);
+    Printf(false, "%Ft prompt file (optional)%E");
+    Printf(false, "%Ba   %s %Fl%Ll%f[change]%E",
+           G.promptFile.empty() ? "(built-in prompt)" : G.promptFile.c_str(), &ScreenPromptFile);
+
+    Printf(false, "");
+    Printf(false, "%Ft describe the part or the change%E");
     Printf(false, "%Ba   %s %Fl%Ll%f[change]%E",
            G.prompt.empty() ? "(empty)" : G.prompt.substr(0, 34).c_str(), &ScreenPrompt);
     if(Busy()) {
         Printf(false, "%Bd   %Fl%Ll%f[cancel]%E", &ScreenCancel);
     } else {
-        Printf(false, "%Bd   %Fl%Ll%f[generate (replaces current sketch)]%E", &ScreenGenerate);
+        Printf(false, "%Bd   %Fl%Ll%f%s%E", &ScreenGenerate,
+               G.editMode ? "[apply to current sketch]" : "[generate (replaces document)]");
+    }
+    if(!Busy() && G.undoCountAfter >= 0 && SS.undo.cnt == G.undoCountAfter) {
+        Printf(false, "%Ba   %Fl%Ll%f[undo AI change]%E", &ScreenUndoAi);
     }
 
     Printf(false, "");
@@ -295,6 +359,7 @@ bool TextWindow::EditControlDoneForAi(const std::string &s) {
         case Edit::AI_TEMPERATURE: G.opt.temperature = std::min(2.0, std::max(0.0, atof(s.c_str()))); break;
         case Edit::AI_RETRIES:     G.opt.retries = std::min(10, std::max(0, atoi(s.c_str()))); break;
         case Edit::AI_PROMPT:      G.prompt = s; break;
+        case Edit::AI_PROMPT_FILE: G.promptFile = s; break;
         default: return false;
     }
     Save();

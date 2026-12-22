@@ -372,6 +372,7 @@ public:
         AI_TEMPERATURE        = 903,
         AI_RETRIES            = 904,
         AI_PROMPT             = 905,
+        AI_PROMPT_FILE        = 906,
         // For TTF text
         TTF_TEXT              = 300,
         // For the step dimension screen
