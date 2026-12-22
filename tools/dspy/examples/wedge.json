@@ -1,0 +1,14 @@
+{
+ "name": "wedge",
+ "description": "Triangular prism: right triangle with legs 40 mm and 30 mm, 10 mm thick.",
+ "current_sketch": "none",
+ "sketch_json": "{\"entities\":[{\"id\":\"L1\",\"type\":\"line\",\"p1\":[0,0],\"p2\":[40,0]},{\"id\":\"L2\",\"type\":\"line\",\"p1\":[40,0],\"p2\":[0,30]},{\"id\":\"L3\",\"type\":\"line\",\"p1\":[0,30],\"p2\":[0,0]}],\"constraints\":[{\"type\":\"coincident\",\"a\":\"L1.p2\",\"b\":\"L2.p1\"},{\"type\":\"coincident\",\"a\":\"L2.p2\",\"b\":\"L3.p1\"},{\"type\":\"coincident\",\"a\":\"L3.p2\",\"b\":\"L1.p1\"},{\"type\":\"coincident\",\"a\":\"L1.p1\",\"b\":\"ORIGIN\"},{\"type\":\"horizontal\",\"a\":\"L1\"},{\"type\":\"vertical\",\"a\":\"L3\"},{\"type\":\"distance\",\"a\":\"L1\",\"value\":40},{\"type\":\"distance\",\"a\":\"L3\",\"value\":30}],\"extrude\":{\"depth\":10}}",
+ "expect": {
+  "bbox": [
+   40,
+   30,
+   10
+  ],
+  "volume": 6000
+ }
+}

@@ -1,0 +1,14 @@
+{
+ "name": "washer",
+ "description": "Washer: outer diameter 30 mm, inner diameter 12 mm, 3 mm thick.",
+ "current_sketch": "none",
+ "sketch_json": "{\"entities\":[{\"id\":\"C1\",\"type\":\"circle\",\"center\":[0,0],\"r\":15},{\"id\":\"C2\",\"type\":\"circle\",\"center\":[0,0],\"r\":6}],\"constraints\":[{\"type\":\"coincident\",\"a\":\"C1.c\",\"b\":\"ORIGIN\"},{\"type\":\"coincident\",\"a\":\"C2.c\",\"b\":\"ORIGIN\"},{\"type\":\"diameter\",\"a\":\"C1\",\"value\":30},{\"type\":\"diameter\",\"a\":\"C2\",\"value\":12}],\"extrude\":{\"depth\":3}}",
+ "expect": {
+  "bbox": [
+   30,
+   30,
+   3
+  ],
+  "volume": 1781.283
+ }
+}

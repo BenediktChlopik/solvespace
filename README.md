@@ -38,6 +38,15 @@ What is in the `ai-assistant` branch:
   (or Ollama) server, pick a model from the list the server reports, describe a
   part and generate it. Network calls run in the background, so the UI stays
   responsive.
+* **Change an existing sketch**: the GUI (default mode) sends the current
+  sketch back to the model as JSON, so "make it 10 mm wider" works. The sketch is
+  rewritten in place as a single undo step (`[undo AI change]` in the window, or
+  Edit -> Undo). Documents with anything the JSON cannot express (splines, other
+  groups, ...) are refused rather than damaged. From the command line:
+  `solvespace-cli ai-sketch --edit part.slvs -p "make it 10 mm wider" -o part2.slvs`.
+* **Optimizable prompt**: `--prompt-file` / the window's prompt-file setting load
+  a system prompt plus examples; [`tools/dspy`](tools/dspy) optimizes them with
+  DSPy against your own model, scored by the real solver.
 * **Solver feedback loop**: if the sketch is under-constrained, contradictory
   or has an open contour, the solver's report is sent back to the model for
   a configurable number of correction rounds.

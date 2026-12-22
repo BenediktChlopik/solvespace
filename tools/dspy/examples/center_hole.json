@@ -1,0 +1,14 @@
+{
+ "name": "center_hole",
+ "description": "Rectangular plate 60 by 40 mm, 4 mm thick, one 10 mm hole in the middle.",
+ "current_sketch": "none",
+ "sketch_json": "{\"entities\":[{\"id\":\"R1\",\"type\":\"rectangle\",\"p1\":[0,0],\"p2\":[60,40]},{\"id\":\"H1\",\"type\":\"circle\",\"center\":[30,20],\"r\":5.0}],\"constraints\":[{\"type\":\"coincident\",\"a\":\"R1.p1\",\"b\":\"ORIGIN\"},{\"type\":\"distance\",\"a\":\"R1.p1\",\"b\":\"R1.p2\",\"value\":60},{\"type\":\"distance\",\"a\":\"R1.p2\",\"b\":\"R1.p3\",\"value\":40},{\"type\":\"distance_x\",\"a\":\"R1.p1\",\"b\":\"H1.c\",\"value\":30},{\"type\":\"distance_y\",\"a\":\"R1.p1\",\"b\":\"H1.c\",\"value\":20},{\"type\":\"diameter\",\"a\":\"H1\",\"value\":10}],\"extrude\":{\"depth\":4}}",
+ "expect": {
+  "bbox": [
+   60,
+   40,
+   4
+  ],
+  "volume": 9285.841
+ }
+}
