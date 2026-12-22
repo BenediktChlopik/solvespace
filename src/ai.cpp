@@ -403,6 +403,11 @@ const double MAX_COORD = 1e5;
 class Builder {
 public:
     std::string report;
+    // Facts about the result, for AiReport.
+    int dof = -1;
+    bool solid = false;
+    double bbox[3] = {0, 0, 0};
+    double volume = 0;
     Status Build(const Json &root);
 
 private:
@@ -691,7 +696,7 @@ Status Builder::Build(const Json &root) {
     SS.GenerateAll(SolveSpaceUI::Generate::ALL, /*andFindFree=*/true);
     Group *sk = SK.GetGroup(SS.GW.activeGroup);
     SolveResult how = sk->solved.how;
-    int dof = sk->solved.dof;
+    dof = sk->solved.dof;
 
     std::string badList;
     for(hConstraint hc : sk->solved.remove) {
@@ -772,6 +777,11 @@ Status Builder::Build(const Json &root) {
                 hi.x = std::max(hi.x, v.x); hi.y = std::max(hi.y, v.y); hi.z = std::max(hi.z, v.z);
             }
         }
+        double vol6 = 0;
+        for(const STriangle &tr : mesh.l) vol6 += tr.a.Dot(tr.b.Cross(tr.c));
+        solid = true;
+        bbox[0] = hi.x - lo.x; bbox[1] = hi.y - lo.y; bbox[2] = hi.z - lo.z;
+        volume = std::fabs(vol6) / 6.0;
         mesh.Clear();
         char buf[200];
         snprintf(buf, sizeof buf, "solid ok, bounding box %.3f x %.3f x %.3f mm",
@@ -791,15 +801,30 @@ bool ReadTextFile(const std::string &path, std::string *out) {
     return true;
 }
 
+AiReport gLastReport;
+
+void SetReport(Status st, const std::string &text, const Builder *b) {
+    AiReport r;
+    r.status = (st == Status::OK) ? "ok" : (st == Status::SOFT) ? "incomplete" : "failed";
+    r.text = text;
+    if(b) {
+        r.dof = b->dof; r.solid = b->solid; r.volume = b->volume;
+        for(int i = 0; i < 3; i++) r.bbox[i] = b->bbox[i];
+    }
+    gLastReport = r;
+}
+
 Status BuildFromText(const std::string &jsonText, std::string *report) {
     Json root; std::string perr;
     if(!JsonParser(jsonText).Parse(&root, &perr)) {
         *report = "Invalid JSON: " + perr + ". Answer with one valid JSON object only.";
+        SetReport(Status::HARD, *report, nullptr);
         return Status::HARD;
     }
     Builder b;
     Status st = b.Build(root);
     *report = b.report;
+    SetReport(st, *report, &b);
     return st;
 }
 
@@ -814,6 +839,21 @@ bool Save(const std::string &outPath) {
 //-----------------------------------------------------------------------------
 // Public API
 //-----------------------------------------------------------------------------
+const AiReport &AiLastReport() { return gLastReport; }
+
+std::string AiReportToJson(const AiReport &r) {
+    char num[64];
+    std::string j = "{\"status\":" + JsonEscape(r.status);
+    j += ",\"dof\":" + std::to_string(r.dof);
+    j += std::string(",\"solid\":") + (r.solid ? "true" : "false");
+    snprintf(num, sizeof num, "%.9g,%.9g,%.9g", r.bbox[0], r.bbox[1], r.bbox[2]);
+    j += std::string(",\"bbox\":[") + num + "]";
+    snprintf(num, sizeof num, "%.9g", r.volume);
+    j += std::string(",\"volume\":") + num;
+    j += ",\"report\":" + JsonEscape(r.text) + "}";
+    return j;
+}
+
 bool AiBuildFromJson(const std::string &json, std::string *report) {
     return BuildFromText(json, report) == Status::OK;
 }
@@ -822,6 +862,7 @@ bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath) 
     std::string text, report;
     if(!ReadTextFile(jsonPath, &text)) {
         fprintf(stderr, "Cannot read '%s'\n", jsonPath.c_str());
+        SetReport(Status::HARD, "cannot read " + jsonPath, nullptr);
         return false;
     }
     SS.Init();
@@ -870,7 +911,7 @@ bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &o
 
 bool AiCommand(const std::vector<std::string> &args) {
     AiOptions opt;
-    std::string prompt, out, fromJson;
+    std::string prompt, out, fromJson, reportJson;
     auto need = [&](size_t &i) -> const std::string & {
         static const std::string empty;
         if(i + 1 >= args.size()) { fprintf(stderr, "Missing value for %s\n", args[i].c_str()); return empty; }
@@ -889,16 +930,22 @@ bool AiCommand(const std::vector<std::string> &args) {
         else if(a == "--timeout") opt.timeoutSec = atoi(need(i).c_str());
         else if(a == "--dump-json") opt.dumpJson = need(i);
         else if(a == "--from-json") fromJson = need(i);
+        else if(a == "--report-json") reportJson = need(i);
         else { fprintf(stderr, "Unrecognized option '%s'.\n", a.c_str()); return false; }
     }
     if(out.empty()) { fprintf(stderr, "ai-sketch: --output <file.slvs> is required.\n"); return false; }
-    if(!fromJson.empty()) return AiRunFromJsonFile(fromJson, out);
+    auto finish = [&](bool ok) {
+        // Machine-readable summary of the last build, e.g. for scoring prompts.
+        if(!reportJson.empty()) std::ofstream(reportJson) << AiReportToJson(AiLastReport()) << "\n";
+        return ok;
+    };
+    if(!fromJson.empty()) return finish(AiRunFromJsonFile(fromJson, out));
     if(prompt.empty()) { fprintf(stderr, "ai-sketch: --prompt \"<description>\" is required.\n"); return false; }
     if(opt.api != "ollama" && opt.api != "openai") {
         fprintf(stderr, "ai-sketch: --api must be 'ollama' or 'openai'.\n"); return false;
     }
     if(opt.retries < 0 || opt.retries > 10) opt.retries = 3;
-    return AiRun(prompt, opt, out);
+    return finish(AiRun(prompt, opt, out));
 }
 
 //-----------------------------------------------------------------------------

@@ -28,6 +28,18 @@ struct AiOptions {
     std::string dumpJson;          // if set, write the accepted JSON here
 };
 
+// Facts about the last build, for tools that score or log results.
+struct AiReport {
+    std::string status;            // "ok", "incomplete" (usable but e.g. under-constrained), "failed"
+    int         dof = -1;          // degrees of freedom left in the sketch
+    bool        solid = false;     // an extrusion produced a solid
+    double      bbox[3] = {0, 0, 0};   // size of the solid in mm
+    double      volume = 0;        // mm^3
+    std::string text;              // the message meant for the user / the model
+};
+const AiReport &AiLastReport();
+std::string AiReportToJson(const AiReport &r);
+
 // Builds the model described by `json` into a fresh SS/SK state. Returns true
 // if the sketch solved without errors. `report` receives a human/LLM readable
 // description of the problem (on failure) or a short summary (on success).

@@ -62,7 +62,7 @@ Commands:
               [--model <name>] [--endpoint <url>] [--api-key <key>]
               [--api ollama|openai]
               [--temperature <t>] [--retries <n>] [--timeout <sec>]
-              [--dump-json <file>]
+              [--dump-json <file>] [--report-json <file>]
     ai-sketch --from-json <file.json> --output <file.slvs>
         Experimental. Asks a locally running LLM (Ollama at
         http://127.0.0.1:11434 by default, or any OpenAI-compatible server
@@ -71,6 +71,8 @@ Commands:
         saves a regular .slvs file. Solver errors are fed back to the model
         for up to --retries corrections. With --from-json the model is not
         contacted and the given JSON description is used instead.
+        --report-json writes the outcome (status, degrees of freedom,
+        bounding box, volume) as JSON, e.g. for scoring prompts.
 )");
 
     auto FormatListFromFileFilters = [](const std::vector<Platform::FileFilter> &filters) {
