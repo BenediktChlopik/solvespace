@@ -126,8 +126,9 @@ SCurve SCurve::MakeCopySplitAgainst(SShell *agnstA, SShell *agnstB,
                     continue;
                 }
 
-                Point2d puv;
-                (pi->srf)->ClosestPointTo(pi->p, &puv, /*mustConverge=*/false);
+                // The intersection may lie beyond the edge of the patch, so don't
+                // use ClosestPointTo(), which would move it onto the edge.
+                Point2d puv = pi->pinter;
 
                 // Split the edge if the intersection lies within the surface's
                 // trim curves, or within the chord tol of the trim curve; want
@@ -153,7 +154,17 @@ SCurve SCurve::MakeCopySplitAgainst(SShell *agnstA, SShell *agnstB,
                 } else {
                     (pi->srf)->PointOnSurfaces(srfA, srfB, &(puv.x), &(puv.y));
                 }
-                pi->p = (pi->srf)->PointAt(puv);
+                Vector refined = (pi->srf)->PointAt(puv);
+                // The pwl segment can cross the surface where the curve itself
+                // just misses it. Then there's nothing nearby to refine to, and
+                // we end up at some other place on the curve. That point
+                // doesn't belong on this segment, and inserting it here would
+                // make the curve fold back on itself. Drop it.
+                if((refined.Minus(pi->p)).MagSquared() > ((p->p).Minus(prev.p)).MagSquared()) {
+                    pi->tag = 1;
+                    continue;
+                }
+                pi->p = refined;
             }
             il.RemoveTagged();
         }
