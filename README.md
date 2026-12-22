@@ -15,7 +15,9 @@ real models. Always check the generated dimensions.
 ## How it works
 
 The model never writes 3d geometry. It answers with JSON describing a **2d sketch**
-(lines, circles, arcs, rectangles, constraints) and optionally an **extrusion**.
+(lines, circles, arcs, rectangles, constraints) on one of the three coordinate planes
+(`XY`, `XZ`, `YZ`, optionally moved by an `offset`) and optionally an **extrusion**. A part
+of several solids (table, bracket, frame) is a list of such `bodies`, which are united.
 SolveSpace's own solver and extrude group build the solid, so the result is a normal
 `.slvs` file you can keep editing by hand. If the sketch is under-constrained,
 contradictory or open, the solver's report goes back to the model for a number of
@@ -71,6 +73,21 @@ solvespace-cli ai-sketch --edit plate.slvs --print-sketch           # current sk
 `--report-json` writes `{status: ok|incomplete|failed, dof, solid, bbox, volume, report}`,
 also on LLM errors.
 
+## 3D parts
+
+| `plane` | sketch x / y | extrusion goes towards |
+|---|---|---|
+| `XY` (default) | X / Y | +Z |
+| `XZ` | X / Z | +Y |
+| `YZ` | Y / Z | +X |
+
+`offset` (mm) moves the plane along that axis. One sketch: put `plane`, `offset`, `entities`,
+`constraints`, `extrude` at the top level. Several solids: `{"bodies": [ {...}, {...} ]}`
+(up to 16, each with its own ids, its own `ORIGIN` and a required `extrude`).
+`test/ai/examples/desk_four_planes.json` is a desk (top, leg, shelf rail on XZ, side rail on YZ).
+Limit: an existing part can be changed only while it is a single XY sketch; several bodies or
+other planes are generated in an empty document (or a new file), not edited afterwards.
+
 ## Behaviour with servers
 
 * **Errors:** any HTTP error code is retried with growing pauses (1 s to 30 s, +-25 % jitter,
@@ -86,7 +103,7 @@ also on LLM errors.
 ## Tests
 
 ```sh
-python3 test/ai/run_tests.py build/bin/solvespace-cli             # 54 tests, no model needed
+python3 test/ai/run_tests.py build/bin/solvespace-cli             # 67 tests, no model needed
 python3 test/ai/check_prompt_examples.py build/bin/solvespace-cli # prompt examples really build
 python3 test/ai/fake_llm.py --port 11500 --reply good.json        # fake model for the GUI
 ```
@@ -96,7 +113,7 @@ codes, API-key check and a simulated small context.
 
 ## Limits
 
-One sketch with one extrusion per request (no revolve, boolean cuts or sketches on faces).
+Bodies are extruded sketches on the three coordinate planes, united (no revolve, boolean cuts, tilted planes or sketches on faces); multi-body parts cannot be edited afterwards.
 The HTTP client is not implemented on Windows (`--from-json` works). Nothing is sent to a
 cloud service by this code.
 

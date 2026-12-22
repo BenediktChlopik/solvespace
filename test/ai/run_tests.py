@@ -580,6 +580,135 @@ class TestSmallContextAndManyAgents(Work):
         self.assertTrue(True)
 
 
+class TestPlanesAndBodies(Work):
+    """Sketches on XY / XZ / YZ with offsets, and parts made of several bodies."""
+
+    def body(self, plane, offset=0, depth=5, w=60, h=50, ident="R"):
+        return {"plane": plane, "offset": offset, "entities": [{"id": ident, "type": "rectangle", "p1": [0, 0], "p2": [w, h]}],
+                "constraints": [{"type": "coincident", "a": ident + ".p1", "b": "ORIGIN"},
+                                {"type": "distance", "a": ident + ".p1", "b": ident + ".p2", "value": w},
+                                {"type": "distance", "a": ident + ".p2", "b": ident + ".p3", "value": h}],
+                "extrude": {"depth": depth}}
+
+    def test_each_plane_and_extrusion_direction(self):
+        # sketch axes and the direction the thickness goes: XY -> Z, XZ -> Y, YZ -> X
+        want = {"XY": [60, 50, 5], "XZ": [60, 5, 50], "YZ": [5, 60, 50]}
+        for plane, bbox in want.items():
+            for off in (0, 100, -40):
+                with self.subTest(plane=plane, offset=off):
+                    _, rep = self.build(self.body(plane, off))
+                    self.assertEqual((rep["status"], rep["dof"]), ("ok", 0), rep["report"])
+                    for g, w in zip(rep["bbox"], bbox):
+                        self.assertAlmostEqual(g, w, delta=0.01)
+                    self.assertAlmostEqual(rep["volume"], 60 * 50 * 5, delta=0.5)
+
+    def test_offset_places_the_body(self):
+        # two bodies far apart on the same axis: the bounding box spans both
+        for plane, axis in (("XY", 2), ("XZ", 1), ("YZ", 0)):
+            _, rep = self.build({"bodies": [self.body(plane, 0, ident="A"), self.body(plane, 200, ident="B")]})
+            with self.subTest(plane):
+                self.assertEqual(rep["status"], "ok", rep["report"])
+                self.assertAlmostEqual(rep["bbox"][axis], 205, delta=0.01)
+                self.assertAlmostEqual(rep["volume"], 2 * 60 * 50 * 5, delta=1)
+
+    def test_overlapping_bodies_are_united(self):
+        _, rep = self.build({"bodies": [self.body("XY", 0, depth=10, ident="A"),
+                                        self.body("XZ", 20, depth=10, ident="B")]})
+        self.assertEqual(rep["status"], "ok", rep["report"])
+        # XZ body fills y=20..30, z=0..50; the XY body z=0..10, y=0..50: overlap 60x10x10
+        self.assertAlmostEqual(rep["volume"], 60 * 50 * 10 + 60 * 10 * 50 - 60 * 10 * 10, delta=1)
+
+    def test_symmetric_and_circles_on_other_planes(self):
+        js = {"plane": "YZ", "offset": 10, "entities": [{"id": "C", "type": "circle", "center": [0, 0], "r": 10}],
+              "constraints": [{"type": "coincident", "a": "C.c", "b": "ORIGIN"}, {"type": "diameter", "a": "C", "value": 20}],
+              "extrude": {"depth": 30, "symmetric": True}}
+        _, rep = self.build(js)
+        self.assertEqual((rep["status"], rep["dof"]), ("ok", 0), rep["report"])
+        self.assertAlmostEqual(rep["bbox"][0], 30, delta=0.01)
+        self.assertAlmostEqual(rep["bbox"][1], 20, delta=0.01)
+        self.assertAlmostEqual(rep["volume"], 3.14159265 * 100 * 30, delta=60)   # tessellated circle
+
+    def test_distance_x_and_y_on_other_planes(self):
+        for plane in ("XZ", "YZ"):
+            js = {"plane": plane, "offset": 5, "entities": [{"id": "R", "type": "rectangle", "p1": [7, 3], "p2": [37, 23]}],
+                  "constraints": [{"type": "distance_x", "a": "ORIGIN", "b": "R.p1", "value": 7},
+                                  {"type": "distance_y", "a": "ORIGIN", "b": "R.p1", "value": 3},
+                                  {"type": "distance", "a": "R.p1", "b": "R.p2", "value": 30},
+                                  {"type": "distance", "a": "R.p2", "b": "R.p3", "value": 20}], "extrude": {"depth": 4}}
+            _, rep = self.build(js)
+            with self.subTest(plane):
+                self.assertEqual((rep["status"], rep["dof"]), ("ok", 0), rep["report"])
+                self.assertAlmostEqual(rep["volume"], 30 * 20 * 4, delta=0.5)
+
+    def test_invalid_plane_input_is_reported(self):
+        for bad, text in (({"plane": "AB"}, "plane"), ({"plane": 3}, "plane"), ({"offset": "x"}, "offset"),
+                          ({"offset": 1e9}, "offset")):
+            js = self.body("XY"); js.update(bad)
+            r, rep = self.build(js)
+            with self.subTest(bad):
+                self.assertEqual(rep["status"], "failed")
+                self.assertIn(text, rep["report"])
+        r, rep = self.build({"bodies": []}); self.assertIn("bodies", rep["report"])
+        r, rep = self.build({"bodies": [1]}); self.assertIn("object", rep["report"])
+        r, rep = self.build({"bodies": [self.body("XY")] * 17}); self.assertIn("1 to 16", rep["report"])
+        b = self.body("XY"); del b["extrude"]
+        r, rep = self.build({"bodies": [self.body("XY", ident="A"), b]}); self.assertIn("bodies[1]", rep["report"])
+
+    def test_errors_name_the_body(self):
+        bad = self.body("XZ", 10, ident="B"); bad["constraints"].append({"type": "distance", "a": "B.p1", "b": "NOPE", "value": 1})
+        _, rep = self.build({"bodies": [self.body("XY", ident="A"), bad]})
+        self.assertEqual(rep["status"], "failed")
+        self.assertIn("bodies[1]", rep["report"])
+        self.assertIn("NOPE", rep["report"])
+
+    def test_under_constrained_body_is_incomplete_and_named(self):
+        loose = self.body("YZ", 0, ident="B"); loose["constraints"] = loose["constraints"][:2]
+        _, rep = self.build({"bodies": [self.body("XY", ident="A"), loose]})
+        self.assertEqual(rep["status"], "incomplete")
+        self.assertIn("bodies[1]", rep["report"])
+        self.assertGreater(rep["dof"], 0)
+
+    def test_saved_document_reloads_with_all_bodies(self):
+        r, rep = self.build({"bodies": [self.body("XY", ident="A"), self.body("YZ", 80, ident="B")]}, name="two")
+        self.assertEqual(rep["status"], "ok")
+        # the saved file must contain what the report says: reading it back shows several groups
+        text = Path(self.f("two.slvs")).read_bytes().decode("utf-8", "replace")
+        self.assertEqual(text.count("Group.type=5001"), 2)   # default sketch (body 0) + the YZ plane group
+
+    def test_changing_an_existing_sketch_into_bodies_is_refused(self):
+        self.build(self.body("XY", ident="A"), name="base")
+        r, rep = self.build({"bodies": [self.body("XY", ident="A"), self.body("XZ", 5, ident="B")]}, name="again",
+                            base=self.f("base.slvs"))
+        self.assertEqual(rep["status"], "failed")
+        self.assertIn("empty document", rep["report"])
+        r, rep = self.build(self.body("XZ", 5, ident="B"), name="again2", base=self.f("base.slvs"))
+        self.assertEqual(rep["status"], "failed")
+
+    def test_multi_body_document_is_not_edited_blindly(self):
+        self.build({"bodies": [self.body("XY", ident="A"), self.body("XZ", 5, ident="B")]}, name="two")
+        r = ai(["--edit", self.f("two.slvs"), "--print-sketch"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Cannot edit", r.err)
+
+    def test_llm_can_answer_with_bodies(self):
+        self.srv = FakeLLM([json.dumps({"bodies": [self.body("XY", ident="A"), self.body("YZ", 70, ident="B")]})])
+        r = self.llm()
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(self.report()["status"], "ok")
+        self.assertAlmostEqual(self.report()["bbox"][0], 75, delta=0.01)
+
+    def test_prompts_describe_planes_and_bodies(self):
+        self.srv = FakeLLM([PLATE])
+        self.llm(extra=["--prompt-profile", "full"])
+        full = self.srv.requests[0]["messages"][0]["content"]
+        self.srv.close(); self.srv = FakeLLM([PLATE])
+        self.llm(extra=["--prompt-profile", "compact"])
+        compact = self.srv.requests[0]["messages"][0]["content"]
+        for p in (full, compact):
+            for word in ('"XZ"', '"YZ"', '"offset"', '"bodies"'):
+                self.assertIn(word, p)
+
+
 class TestPromptFile(Work):
     def prompt(self, **kw):
         p = {"system": "SYS", "demos": [{"description": "d", "current_sketch": "none", "sketch_json": "{}"}]}

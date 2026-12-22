@@ -16,8 +16,8 @@ examples = []
 for prompt in prompts:
   examples += re.findall(r"^EXAMPLE \d\ndescription: [^\n]*\ncurrent_sketch: ([^\n]*)\nanswer:\n(\{.*?\})\n?(?=\n|\Z)",
                       prompt, re.S | re.M)
-expected = [([80, 50, 5], 4), ([40, 10, 3], 3), ([60, 20, 5], 3), None]   # bbox, depth (info only)
-assert len(examples) == 4, f"found {len(examples)} examples"
+expected = [([80, 50, 5], 4), ([40, 10, 3], 3), ([60, 20, 5], 3), ([40, 30, 30], 0), None]   # bbox, depth (info only)
+assert len(examples) == 5, f"found {len(examples)} examples"
 td = tempfile.mkdtemp()
 examples_bbox_of_plate = [80, 50, 5]   # filled below if the compact example differs
 bad = 0

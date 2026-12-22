@@ -1,0 +1,14 @@
+{
+ "name": "l_bracket_xz",
+ "description": "L bracket: 40x30x4 base plate plus 40x30x4 upright on the back edge.",
+ "current_sketch": "none",
+ "sketch_json": "{\"bodies\":[{\"plane\":\"XY\",\"entities\":[{\"id\":\"B\",\"type\":\"rectangle\",\"p1\":[0,0],\"p2\":[40,30]}],\"constraints\":[{\"type\":\"coincident\",\"a\":\"B.p1\",\"b\":\"ORIGIN\"},{\"type\":\"distance\",\"a\":\"B.p1\",\"b\":\"B.p2\",\"value\":40},{\"type\":\"distance\",\"a\":\"B.p2\",\"b\":\"B.p3\",\"value\":30}],\"extrude\":{\"depth\":4}},{\"plane\":\"XZ\",\"offset\":26,\"entities\":[{\"id\":\"U\",\"type\":\"rectangle\",\"p1\":[0,0],\"p2\":[40,30]}],\"constraints\":[{\"type\":\"coincident\",\"a\":\"U.p1\",\"b\":\"ORIGIN\"},{\"type\":\"distance\",\"a\":\"U.p1\",\"b\":\"U.p2\",\"value\":40},{\"type\":\"distance\",\"a\":\"U.p2\",\"b\":\"U.p3\",\"value\":30}],\"extrude\":{\"depth\":4}}]}",
+ "expect": {
+  "bbox": [
+   40,
+   30,
+   30
+  ],
+  "volume": 8960
+ }
+}

@@ -435,7 +435,7 @@ bool LlmChat(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::string
 }
 
 // Built-in system prompt. Every JSON example in it is checked in test/ai (see ai-sketch --from-json).
-const char *SYSTEM_PROMPT = R"PROMPT(You are the CAD assistant inside SolveSpace, a parametric CAD program. You turn a request into ONE 2D sketch on the XY plane and, optionally, ONE extrusion of it. SolveSpace's constraint solver computes the real geometry from your constraints; you never calculate the final shape yourself.
+const char *SYSTEM_PROMPT = R"PROMPT(You are the CAD assistant inside SolveSpace, a parametric CAD program. You turn a request into a 2D sketch on one of the coordinate planes (XY, XZ or YZ) and, optionally, an extrusion of it; parts made of several solids are a list of such bodies. SolveSpace's constraint solver computes the real geometry from your constraints; you never calculate the final shape yourself.
 
 OUTPUT
 Reply with one JSON object and nothing else: no explanation, no ``` fences, no comments. Units are millimetres and degrees. A point is [x, y]. ORIGIN is the point [0,0].
@@ -468,8 +468,10 @@ SCHEMA (text after // is explanation only and must never appear in your answer)
     {"type":"midpoint","a":POINT,"b":"L1"},
     {"type":"fix","a":POINT}                                        // freeze a point where it currently is
   ],
-  "extrude": {"depth": n, "symmetric": false}                       // optional; leave out for a pure 2D sketch
+  "extrude": {"depth": n, "symmetric": false},                      // optional; leave out for a pure 2D sketch
+  "plane": "XY" | "XZ" | "YZ", "offset": n                          // optional, see 3D PARTS
 }
+or, for a part of several solids: {"bodies": [ {the object above, with "extrude"}, ... ]}
 
 REFERENCES
 An entity is named by its id ("L1"). Points: "L1.p1" "L1.p2" (line ends), "C1.c" (circle or arc centre), "A1.p1" "A1.p2" (arc ends), "ORIGIN". Rectangle corners: "R1.p1" lower-left, "R1.p2" lower-right, "R1.p3" upper-right, "R1.p4" upper-left; rectangle sides (lines): "R1.bottom" "R1.right" "R1.top" "R1.left". Ids are unique and contain no ".".
@@ -484,6 +486,12 @@ HOW TO BUILD A GOOD SKETCH
 7. To end an arc cleanly on a straight edge, constrain its end points with "vertical" or "horizontal" relative to its centre; the lines then connect the arcs.
 8. Extrusion: "depth" is the thickness. "symmetric": true extrudes half to each side of the sketch plane. Add "extrude" only if the request has a solid, thickness, height or depth; otherwise answer with the 2D sketch.
 9. Use a rectangle for rectangular outlines and lines and arcs for everything else. Pick sensible values for dimensions the request leaves open and keep to every number it gives.
+
+3D PARTS: PLANES AND BODIES
+- A sketch lies on a plane: "plane":"XY" (default: sketch x = X, y = Y, the extrusion goes towards +Z), "XZ" (x = X, y = Z, goes towards +Y) or "YZ" (x = Y, y = Z, goes towards +X). "offset" (mm, default 0) moves the plane along its extrusion axis, so an XY body with offset 40 and depth 5 fills Z = 40..45. ORIGIN is the point of the plane at that offset.
+- One extruded sketch is one body: put plane, offset, entities, constraints and extrude at the top level, as before.
+- A part made of several solids (a table, a bracket, a frame) is {"bodies":[ BODY, BODY, ... ]}, at most 16, each BODY exactly like the single sketch above (plane, offset, entities, constraints, extrude). Every body needs its "extrude". Each body has its own ids and its own ORIGIN. The bodies are united into one solid. Let touching bodies overlap by a little so that they join.
+- Work out the world position of every body first (which axis it extends along, from where to where), then choose plane, offset, sketch coordinates and depth.
 
 CHANGING A SKETCH
 - Answer with the COMPLETE changed JSON, never only the difference.
@@ -567,10 +575,16 @@ answer:
  {"type":"distance","a":"L1.p1","b":"L2.p1","value":60},
  {"type":"distance","a":"L2.p1","b":"L3.p1","value":20}],
 "extrude":{"depth":5}}
-)PROMPT";
+
+
+EXAMPLE 4
+description: L bracket: a 40x30 base plate, 4 mm thick, lying on the floor, and an upright plate 40 wide, 30 high and 4 thick that stands on the back edge of the base
+current_sketch: none
+answer:
+{"bodies":[{"plane":"XY","entities":[{"id":"B","type":"rectangle","p1":[0,0],"p2":[40,30]}],"constraints":[{"type":"coincident","a":"B.p1","b":"ORIGIN"},{"type":"distance","a":"B.p1","b":"B.p2","value":40},{"type":"distance","a":"B.p2","b":"B.p3","value":30}],"extrude":{"depth":4}},{"plane":"XZ","offset":26,"entities":[{"id":"U","type":"rectangle","p1":[0,0],"p2":[40,30]}],"constraints":[{"type":"coincident","a":"U.p1","b":"ORIGIN"},{"type":"distance","a":"U.p1","b":"U.p2","value":40},{"type":"distance","a":"U.p2","b":"U.p3","value":30}],"extrude":{"depth":4}}]})PROMPT";
 
 // Short version for small context windows (about a third of the size).
-const char *SYSTEM_PROMPT_COMPACT = R"PROMPT(You are the CAD assistant in SolveSpace. Turn the request into ONE 2D sketch on the XY plane plus an optional extrusion. Reply with one JSON object only: no prose, no ``` fences, no comments. Units: mm and degrees. Points are [x,y]. ORIGIN is [0,0].
+const char *SYSTEM_PROMPT_COMPACT = R"PROMPT(You are the CAD assistant in SolveSpace. Turn the request into a 2D sketch on a coordinate plane plus an optional extrusion; a part of several solids is a list of such bodies. Reply with one JSON object only: no prose, no ``` fences, no comments. Units: mm and degrees. Points are [x,y]. ORIGIN is [0,0].
 
 Request: "description: ..." and "current_sketch: none" (new sketch) or the JSON of the existing sketch. To change a sketch, answer with the COMPLETE changed JSON: keep all ids and everything the change does not touch, change the constraint values (not only coordinates). A missing "extrude" keeps the existing one.
 
@@ -592,6 +606,8 @@ Rules:
 - Close contours with coincident. A circle inside the outer contour is a hole.
 - Position circles with distance_x and distance_y from a corner (negative from the right or top side), then give the diameter.
 - Add "extrude" only when a thickness or height is asked; symmetric:true goes half to each side.
+- Planes: "plane":"XY" (default; sketch x=X, y=Y, extrudes towards +Z), "XZ" (x=X, y=Z, towards +Y), "YZ" (x=Y, y=Z, towards +X); "offset" moves the plane along that axis (mm). ORIGIN is the plane's origin.
+- Several solids (table, bracket, frame): {"bodies":[BODY,...]} up to 16, each BODY = plane, offset, entities, constraints, extrude (required), own ids and ORIGIN; they are united. Work out each body's world position first; let touching bodies overlap slightly.
 
 EXAMPLE 1
 description: plate 80x50 mm, 5 mm thick, 4 holes of 4 mm diameter, 6 mm from the edges
@@ -641,6 +657,19 @@ private:
     std::vector<std::string> problems;
     hEntity axisLine[2];
     bool haveAxis[2] = {false, false};
+    hEntity origin;                      // origin point of the plane that is being drawn on
+
+    Status BuildBody(const Json &body, int bi, bool multi, bool useTarget, hGroup targetSketch,
+                     bool targetHasExtrude, hGroup targetExtrude, std::string *msg);
+    hGroup NewPlaneGroup(int axis, double offset);
+    // Sketch coordinates [x,y] -> world point on the plane that is drawn on.
+    Vector ToWorld(Vector local) {
+        Entity *wp = SK.GetEntity(SS.GW.ActiveWorkplane());
+        EntityBase *nm = wp->Normal();
+        return wp->WorkplaneGetOffset().Plus(nm->NormalU().ScaledBy(local.x))
+                                       .Plus(nm->NormalV().ScaledBy(local.y));
+    }
+    static bool ParsePlane(const Json &body, int *axis, double *offset, std::string *why);
 
     hEntity Axis(int i);
     void Problem(const std::string &s) { problems.push_back(s); }
@@ -669,7 +698,7 @@ Ref Builder::Resolve(const std::string &ref) {
     Ref r;
     if(ref == "ORIGIN") {
         r.ok = r.point = true;
-        r.h = Request::HREQUEST_REFERENCE_XY.entity(1);
+        r.h = origin;
         return r;
     }
     std::string id = ref, sub;
@@ -726,15 +755,15 @@ void Builder::AddEntity(const Json &e, int idx) {
             Problem(where + ": line needs distinct p1 and p2 as [x,y]"); return;
         }
         o.kind = 'L'; o.req = mk(Request::Type::LINE_SEGMENT);
-        SK.GetEntity(o.req.entity(1))->PointForceTo(a);
-        SK.GetEntity(o.req.entity(2))->PointForceTo(b);
+        SK.GetEntity(o.req.entity(1))->PointForceTo(ToWorld(a));
+        SK.GetEntity(o.req.entity(2))->PointForceTo(ToWorld(b));
     } else if(t == "circle") {
         double r;
         if(!Pt(e.Get("center"), &a) || !Num(e.Get("r"), &r, 1e-6, MAX_COORD)) {
             Problem(where + ": circle needs center [x,y] and r > 0"); return;
         }
         o.kind = 'C'; o.req = mk(Request::Type::CIRCLE);
-        SK.GetEntity(o.req.entity(1))->PointForceTo(a);
+        SK.GetEntity(o.req.entity(1))->PointForceTo(ToWorld(a));
         SK.GetEntity(o.req.entity(64))->DistanceForceTo(r);
     } else if(t == "arc") {
         if(!Pt(e.Get("center"), &c) || !Pt(e.Get("p1"), &a) || !Pt(e.Get("p2"), &b) ||
@@ -742,9 +771,9 @@ void Builder::AddEntity(const Json &e, int idx) {
             Problem(where + ": arc needs center, p1, p2 as [x,y] (p1,p2 different from center)"); return;
         }
         o.kind = 'A'; o.req = mk(Request::Type::ARC_OF_CIRCLE);
-        SK.GetEntity(o.req.entity(1))->PointForceTo(c);
-        SK.GetEntity(o.req.entity(2))->PointForceTo(a);
-        SK.GetEntity(o.req.entity(3))->PointForceTo(b);
+        SK.GetEntity(o.req.entity(1))->PointForceTo(ToWorld(c));
+        SK.GetEntity(o.req.entity(2))->PointForceTo(ToWorld(a));
+        SK.GetEntity(o.req.entity(3))->PointForceTo(ToWorld(b));
     } else if(t == "rectangle") {
         if(!Pt(e.Get("p1"), &a) || !Pt(e.Get("p2"), &b) || a.x == b.x || a.y == b.y) {
             Problem(where + ": rectangle needs p1 and p2 with different x and y"); return;
@@ -756,8 +785,8 @@ void Builder::AddEntity(const Json &e, int idx) {
         o.kind = 'R';
         for(int i = 0; i < 4; i++) {
             o.side[i] = mk(Request::Type::LINE_SEGMENT);
-            SK.GetEntity(o.side[i].entity(1))->PointForceTo(P[i]);
-            SK.GetEntity(o.side[i].entity(2))->PointForceTo(P[i + 1]);
+            SK.GetEntity(o.side[i].entity(1))->PointForceTo(ToWorld(P[i]));
+            SK.GetEntity(o.side[i].entity(2))->PointForceTo(ToWorld(P[i + 1]));
         }
         for(int i = 0; i < 4; i++) {
             Constraint::ConstrainCoincident(o.side[i].entity(2), o.side[(i + 1) % 4].entity(1));
@@ -790,9 +819,9 @@ hEntity Builder::Axis(int i) {
     if(haveAxis[i]) return axisLine[i];
     hRequest hr = SS.GW.AddRequest(Request::Type::LINE_SEGMENT, /*rememberForUndo=*/false);
     SK.GetRequest(hr)->construction = true;
-    SK.GetEntity(hr.entity(1))->PointForceTo(Vector::From(0, 0, 0));
-    SK.GetEntity(hr.entity(2))->PointForceTo(Vector::From(i == 0 ? 1 : 0, i == 0 ? 0 : 1, 0));
-    Constraint::ConstrainCoincident(hr.entity(1), Request::HREQUEST_REFERENCE_XY.entity(1));
+    SK.GetEntity(hr.entity(1))->PointForceTo(ToWorld(Vector::From(0, 0, 0)));
+    SK.GetEntity(hr.entity(2))->PointForceTo(ToWorld(Vector::From(i == 0 ? 1 : 0, i == 0 ? 0 : 1, 0)));
+    Constraint::ConstrainCoincident(hr.entity(1), origin);
     Constraint::Constrain(i == 0 ? Constraint::Type::HORIZONTAL : Constraint::Type::VERTICAL,
                           Entity::NO_ENTITY, Entity::NO_ENTITY, hr.entity(0));
     Add(-1, Constraint::Type::PT_PT_DISTANCE, 1, hr.entity(1), hr.entity(2),
@@ -951,54 +980,101 @@ Status Builder::Build(const Json &root, bool inPlace) {
     return st;
 }
 
-Status Builder::BuildImpl(const Json &root, bool inPlace) {
-    EditTarget target;
-    if(inPlace) {
-        std::string why;
-        if(!FindEditTarget(&target, &why)) {
-            report = "Cannot edit the current document: " + why + ".";
-            return Status::HARD;
-        }
-        SK.request.ClearTags();
-        SK.constraint.ClearTags();
-        for(Request &r : SK.request) if(r.group == target.sketch) r.tag = 1;
-        for(Constraint &c : SK.constraint) if(c.group == target.sketch) c.tag = 1;
-        SK.constraint.RemoveTagged();
-        SK.request.RemoveTagged();
-        SS.GW.activeGroup = target.sketch;
-        SS.GenerateAll(SolveSpaceUI::Generate::ALL);
-    } else {
-        SS.NewFile();
-        SS.AfterNewFile();
+bool Builder::ParsePlane(const Json &body, int *axis, double *offset, std::string *why) {
+    *axis = 0; *offset = 0;
+    if(const Json *p = body.Get("plane")) {
+        std::string v = p->t == Json::STR ? p->s : "";
+        for(char &c : v) c = (char)toupper((unsigned char)c);
+        if(v == "XY") *axis = 0; else if(v == "XZ") *axis = 1; else if(v == "YZ") *axis = 2;
+        else { *why = "\"plane\" must be \"XY\", \"XZ\" or \"YZ\"."; return false; }
     }
-    const hGroup sketchGroup = SS.GW.activeGroup;
+    if(const Json *o = body.Get("offset")) {
+        if(!o->IsNum() || std::fabs(o->n) > MAX_COORD) {
+            *why = "\"offset\" must be a number (distance of the plane from the origin).";
+            return false;
+        }
+        *offset = o->n;
+    }
+    return true;
+}
+
+// A new sketch group on one of the coordinate planes, moved along its normal by "offset".
+// axis: 0 = XY (normal +Z), 1 = XZ (sketch x = X, sketch y = Z), 2 = YZ (sketch x = Y, y = Z).
+hGroup Builder::NewPlaneGroup(int axis, double offset) {
+    hEntity org = Request::HREQUEST_REFERENCE_XY.entity(1);
+    if(offset != 0) {
+        Request r = {};
+        r.type      = Request::Type::DATUM_POINT;
+        r.group     = Group::HGROUP_REFERENCES;
+        r.workplane = Entity::FREE_IN_3D;
+        SK.request.AddAndAssignId(&r);
+        SS.GenerateAll();
+        Vector p = Vector::From(axis == 2 ? offset : 0, axis == 1 ? offset : 0, axis == 0 ? offset : 0);
+        SK.GetEntity(r.h.entity(0))->PointForceTo(p);
+        org = r.h.entity(0);
+    }
+    Group g = {};
+    g.visible = true;
+    g.scale   = 1;
+    g.name    = C_("group-name", "sketch-in-plane");
+    g.type    = Group::Type::DRAWING_WORKPLANE;
+    g.subtype = Group::Subtype::WORKPLANE_BY_POINT_ORTHO;
+    g.predef.q = axis == 0 ? Quaternion::From(1, 0, 0, 0)
+               : axis == 1 ? Quaternion::From(Vector::From(1, 0, 0), Vector::From(0, 0, 1))
+                           : Quaternion::From(0.5, 0.5, 0.5, 0.5);   // u = Y, v = Z (the reference YZ plane)
+    g.predef.origin = org;
+    int order = 0;
+    for(hGroup hg : SK.groupOrder) order = std::max(order, SK.GetGroup(hg)->order);
+    g.order = order + 1;
+    SK.group.AddAndAssignId(&g);
+    SK.GetGroup(g.h)->activeWorkplane = g.h.entity(0);
+    SS.GW.activeGroup = g.h;
+    SS.GenerateAll();
+    return g.h;
+}
+
+Status Builder::BuildBody(const Json &body, int bi, bool multi, bool useTarget,
+                          hGroup targetSketch, bool targetHasExtrude, hGroup targetExtrude,
+                          std::string *msg) {
+    (void)bi; (void)multi;
+    int axis; double planeOffset; std::string why;
+    if(!ParsePlane(body, &axis, &planeOffset, &why)) { *msg = why; return Status::HARD; }
+    hGroup sketchGroup;
+    if(useTarget) {
+        sketchGroup = targetSketch;
+        SS.GW.activeGroup = sketchGroup;
+        origin = Request::HREQUEST_REFERENCE_XY.entity(1);
+    } else {
+        sketchGroup = NewPlaneGroup(axis, planeOffset);
+        origin = sketchGroup.entity(2);
+    }
     objs.clear(); constraintIndex.clear(); problems.clear();
     haveAxis[0] = haveAxis[1] = false;
 
-    const Json *ents = root.Get("entities"), *cons = root.Get("constraints");
-    if(root.t != Json::OBJ || !ents || ents->t != Json::ARR || ents->a.empty()) {
-        report = "The JSON must be an object with a non-empty \"entities\" array.";
+    const Json *ents = body.Get("entities"), *cons = body.Get("constraints");
+    if(body.t != Json::OBJ || !ents || ents->t != Json::ARR || ents->a.empty()) {
+        *msg = "The JSON must be an object with a non-empty \"entities\" array.";
         return Status::HARD;
     }
     if((int)ents->a.size() > MAX_ENTITIES || (cons && (int)cons->a.size() > MAX_CONSTRAINTS)) {
-        report = "Too many entities or constraints.";
+        *msg = "Too many entities or constraints.";
         return Status::HARD;
     }
-    // Everything is drawn in the default XY workplane of the default group.
     for(size_t i = 0; i < ents->a.size(); i++) AddEntity(ents->a[i], (int)i);
     if(cons && cons->t == Json::ARR) {
         for(size_t i = 0; i < cons->a.size(); i++) AddConstraint(cons->a[i], (int)i);
     }
     if(!problems.empty()) {
-        report = "Validation errors:";
-        for(auto &p : problems) report += "\n- " + p;
+        *msg = "Validation errors:";
+        for(auto &p : problems) *msg += "\n- " + p;
         return Status::HARD;
     }
 
     SS.GenerateAll(SolveSpaceUI::Generate::ALL, /*andFindFree=*/true);
     Group *sk = SK.GetGroup(sketchGroup);
     SolveResult how = sk->solved.how;
-    dof = sk->solved.dof;
+    dof += sk->solved.dof;
+    int bodyDof = sk->solved.dof;
 
     std::string badList;
     for(hConstraint hc : sk->solved.remove) {
@@ -1008,19 +1084,19 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
 
     Status st = Status::OK;
     if(how == SolveResult::DIDNT_CONVERGE || how == SolveResult::REDUNDANT_DIDNT_CONVERGE) {
-        report = "The solver did not converge: the constraints are contradictory or the starting "
+        *msg = "The solver did not converge: the constraints are contradictory or the starting "
                  "coordinates are too far from a valid solution. Suspect:" +
                  (badList.empty() ? std::string(" (unknown)") : badList) +
                  ". Fix the constraints and/or give better starting coordinates.";
         return Status::HARD;
     } else if(how == SolveResult::REDUNDANT_OKAY) {
-        report = "Some constraints are redundant (over-constrained). Remove one of:" + badList + ".";
+        *msg = "Some constraints are redundant (over-constrained). Remove one of:" + badList + ".";
         st = Status::SOFT;
     } else if(how != SolveResult::OKAY) {
-        report = "The solver failed (code " + std::to_string((int)how) + ").";
+        *msg = "The solver failed (code " + std::to_string((int)how) + ").";
         return Status::HARD;
-    } else if(dof != 0) {
-        report = "The sketch is not fully constrained: " + std::to_string(dof) +
+    } else if(bodyDof != 0) {
+        *msg = "The sketch is not fully constrained: " + std::to_string(bodyDof) +
                  " degree(s) of freedom remain. Add constraints for the missing positions/sizes "
                  "(anchor the sketch to ORIGIN, constrain every circle position and size).";
         st = Status::SOFT;
@@ -1029,22 +1105,28 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
     // Optional extrusion, using SolveSpace's own extrude group. When editing, an existing
     // extrusion is reused (and kept if the answer has no "extrude").
     std::string summary = "sketch ok";
-    const Json *ex = root.Get("extrude");
+    const Json *ex = body.Get("extrude");
     double depth = 0;
     bool symmetric = false;
     if(ex) {
         if(ex->t != Json::OBJ || !Num(ex->Get("depth"), &depth, 1e-6, MAX_COORD)) {
-            report = "\"extrude\" needs {\"depth\": number > 0}.";
+            *msg = "\"extrude\" needs {\"depth\": number > 0}.";
             return Status::HARD;
         }
         const Json *sym = ex->Get("symmetric");
         symmetric = sym && sym->t == Json::BOOL && sym->b;
     }
-    if(ex || target.haveExtrude) {
+    if(ex || targetHasExtrude) {
         hGroup eg;
         Vector n = SK.GetEntity(SK.GetGroup(sketchGroup)->activeWorkplane)->Normal()->NormalN();
-        if(target.haveExtrude) {
-            eg = target.extrude;
+        if(!useTarget) {
+            // The extrusion always goes towards +Z (XY), +Y (XZ) or +X (YZ).
+            Vector wa = axis == 0 ? Vector::From(0, 0, 1) : axis == 1 ? Vector::From(0, 1, 0)
+                                                                      : Vector::From(1, 0, 0);
+            if(n.Dot(wa) < 0) n = n.ScaledBy(-1);
+        }
+        if(targetHasExtrude) {
+            eg = targetExtrude;
             if(ex) SK.GetGroup(eg)->subtype = symmetric ? Group::Subtype::TWO_SIDED
                                                         : Group::Subtype::ONE_SIDED;
         } else {
@@ -1078,12 +1160,12 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
 
         // Verify that a solid came out, and report its size.
         if(gg->thisShell.IsEmpty()) {
-            report = "Extrusion produced no solid. The sketch must contain at least one closed, "
+            *msg = "Extrusion produced no solid. The sketch must contain at least one closed, "
                      "non-self-intersecting contour (all endpoints coincident).";
             return Status::HARD;
         }
         SMesh mesh = {};
-        gg->thisShell.TriangulateInto(&mesh);
+        gg->runningShell.TriangulateInto(&mesh);   // the union of all bodies so far
         Vector lo = Vector::From(1e30, 1e30, 1e30), hi = Vector::From(-1e30, -1e30, -1e30);
         for(const STriangle &tr : mesh.l) {
             for(Vector v : {tr.a, tr.b, tr.c}) {
@@ -1102,8 +1184,112 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
                  hi.x - lo.x, hi.y - lo.y, hi.z - lo.z);
         summary = buf;
     }
-    if(st == Status::OK) report = summary + " (0 degrees of freedom)";
-    else report += "\n(" + summary + ")";
+    if(st == Status::OK) *msg = summary + " (0 degrees of freedom)";
+    else *msg += "\n(" + summary + ")";
+    return st;
+}
+
+
+Status Builder::BuildImpl(const Json &root, bool inPlace) {
+    if(root.t != Json::OBJ) {
+        report = "The JSON must be an object with a non-empty \"entities\" array.";
+        return Status::HARD;
+    }
+    // One body (the keys of the root object) or several ("bodies": [...]), each on its own plane.
+    std::vector<const Json *> bodies;
+    const Json *bj = root.Get("bodies");
+    bool multi = false;
+    if(bj) {
+        if(bj->t != Json::ARR || bj->a.empty() || bj->a.size() > 16) {
+            report = "\"bodies\" must be an array of 1 to 16 objects.";
+            return Status::HARD;
+        }
+        for(const Json &b : bj->a) {
+            if(b.t != Json::OBJ) { report = "Every entry of \"bodies\" must be an object."; return Status::HARD; }
+            bodies.push_back(&b);
+        }
+        multi = true;
+    } else {
+        bodies.push_back(&root);
+    }
+    bool needsFresh = multi;
+    for(const Json *b : bodies) {
+        int ax; double off; std::string why;
+        if(!ParsePlane(*b, &ax, &off, &why)) { report = why; return Status::HARD; }
+        if(ax != 0 || off != 0) needsFresh = true;
+    }
+    if(multi) {
+        for(size_t i = 0; i < bodies.size(); i++) {
+            if(bodies.size() > 1 && !bodies[i]->Get("extrude")) {
+                report = "bodies[" + std::to_string(i) + "]: every body of a multi-body part needs its own \"extrude\".";
+                return Status::HARD;
+            }
+        }
+    }
+
+    EditTarget target;
+    bool useTarget0 = false;       // body 0 draws in the existing sketch group
+    if(inPlace) {
+        std::string why;
+        if(!FindEditTarget(&target, &why)) {
+            report = "Cannot edit the current document: " + why + ".";
+            return Status::HARD;
+        }
+        if(!needsFresh) {
+            SK.request.ClearTags();
+            SK.constraint.ClearTags();
+            for(Request &r : SK.request) if(r.group == target.sketch) r.tag = 1;
+            for(Constraint &c : SK.constraint) if(c.group == target.sketch) c.tag = 1;
+            SK.constraint.RemoveTagged();
+            SK.request.RemoveTagged();
+            SS.GW.activeGroup = target.sketch;
+            SS.GenerateAll(SolveSpaceUI::Generate::ALL);
+            useTarget0 = true;
+        } else {
+            // Bodies on other planes are added as new groups; only a still empty document allows it.
+            bool blank = !target.haveExtrude;
+            for(Request &r : SK.request) if(r.group == target.sketch) blank = false;
+            if(!blank) {
+                report = "Cannot change the current part into one with several bodies or other planes: "
+                         "start from an empty document.";
+                return Status::HARD;
+            }
+            int ax; double off; std::string w;
+            ParsePlane(*bodies[0], &ax, &off, &w);
+            useTarget0 = (ax == 0 && off == 0);
+        }
+    } else {
+        SS.NewFile();
+        SS.AfterNewFile();
+        int ax; double off; std::string w;
+        ParsePlane(*bodies[0], &ax, &off, &w);
+        useTarget0 = (ax == 0 && off == 0);
+        target.sketch = SS.GW.activeGroup;
+    }
+
+    dof = 0;
+    Status st = Status::OK;
+    std::string soft, lastOk;
+    for(size_t i = 0; i < bodies.size(); i++) {
+        std::string msg;
+        bool useT = (i == 0) && useTarget0;
+        bool editExtrude = useT && inPlace && !needsFresh && target.haveExtrude;
+        Status bs = BuildBody(*bodies[i], (int)i, multi, useT, target.sketch, editExtrude,
+                              target.extrude, &msg);
+        std::string prefix = multi ? "bodies[" + std::to_string(i) + "]: " : "";
+        if(bs == Status::HARD) {
+            // keep the lines of the message readable: prefix the first line only
+            report = prefix + msg;
+            return Status::HARD;
+        }
+        if(bs == Status::SOFT) { st = Status::SOFT; soft += (soft.empty() ? "" : "\n") + prefix + msg; }
+        else lastOk = msg;
+    }
+    if(st == Status::OK) {
+        report = multi ? std::to_string(bodies.size()) + " bodies, " + lastOk : lastOk;
+    } else {
+        report = soft;
+    }
     return st;
 }
 
