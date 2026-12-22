@@ -327,6 +327,12 @@ const char *SYSTEM_PROMPT = R"(You are a CAD assistant for SolveSpace. You descr
 
 Units: millimetres, degrees. Coordinates are [x, y]. ORIGIN is the point [0,0].
 
+Each request has two parts: "description:" (what the user wants) and "current_sketch:". If current_sketch is
+"none", create a new sketch. Otherwise it is the JSON of the existing sketch: change it as asked and answer with
+the COMPLETE changed JSON (never only the difference). Keep every id, entity and constraint that the change does
+not touch, and change the matching constraint values instead of only the coordinates. An existing "extrude" is
+kept when you leave it out.
+
 Schema:
 {
   "entities": [
@@ -1268,6 +1274,7 @@ bool AiCommand(const std::vector<std::string> &args) {
         else if(a == "--report-json") reportJson = need(i);
         else if(a == "--prompt-file") opt.promptFile = need(i);
         else if(a == "--edit") editFile = need(i);
+        else if(a == "--print-system-prompt") { printf("%s\n", SYSTEM_PROMPT); return true; }
         else if(a == "--print-sketch") printSketch = true;
         else { fprintf(stderr, "Unrecognized option '%s'.\n", a.c_str()); return false; }
     }

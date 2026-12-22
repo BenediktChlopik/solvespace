@@ -62,7 +62,7 @@ Commands:
               [--model <name>] [--endpoint <url>] [--api-key <key>]
               [--api ollama|openai]
               [--temperature <t>] [--retries <n>] [--timeout <sec>]
-              [--dump-json <file>] [--report-json <file>] [--prompt-file <file>] [--edit <file.slvs>] [--print-sketch]
+              [--dump-json <file>] [--report-json <file>] [--prompt-file <file>] [--edit <file.slvs>] [--print-sketch] [--print-system-prompt]
     ai-sketch --from-json <file.json> --output <file.slvs>
         Experimental. Asks a locally running LLM (Ollama at
         http://127.0.0.1:11434 by default, or any OpenAI-compatible server
