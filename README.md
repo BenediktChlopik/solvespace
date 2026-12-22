@@ -85,8 +85,9 @@ also on LLM errors.
 `constraints`, `extrude` at the top level. Several solids: `{"bodies": [ {...}, {...} ]}`
 (up to 16, each with its own ids, its own `ORIGIN` and a required `extrude`).
 `test/ai/examples/desk_four_planes.json` is a desk (top, leg, shelf rail on XZ, side rail on YZ).
-Limit: an existing part can be changed only while it is a single XY sketch; several bodies or
-other planes are generated in an empty document (or a new file), not edited afterwards.
+Changing a part later works for everything this assistant made: the whole part (all bodies,
+planes and offsets) is sent to the model as JSON and rebuilt from its answer, as one undo step.
+Documents with other groups or content the JSON cannot express are refused, not damaged.
 
 ## Behaviour with servers
 
@@ -103,7 +104,7 @@ other planes are generated in an empty document (or a new file), not edited afte
 ## Tests
 
 ```sh
-python3 test/ai/run_tests.py build/bin/solvespace-cli             # 67 tests, no model needed
+python3 test/ai/run_tests.py build/bin/solvespace-cli             # 72 tests, no model needed
 python3 test/ai/check_prompt_examples.py build/bin/solvespace-cli # prompt examples really build
 python3 test/ai/fake_llm.py --port 11500 --reply good.json        # fake model for the GUI
 ```
@@ -113,7 +114,7 @@ codes, API-key check and a simulated small context.
 
 ## Limits
 
-Bodies are extruded sketches on the three coordinate planes, united (no revolve, boolean cuts, tilted planes or sketches on faces); multi-body parts cannot be edited afterwards.
+Bodies are extruded sketches on the three coordinate planes, united (no revolve, boolean cuts, tilted planes or sketches on faces); sketches on faces and parts from other tools cannot be edited.
 The HTTP client is not implemented on Windows (`--from-json` works). Nothing is sent to a
 cloud service by this code.
 

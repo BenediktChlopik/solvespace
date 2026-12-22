@@ -499,6 +499,7 @@ CHANGING A SKETCH
 - Change the matching constraint values (for example the "distance" value), not just the coordinates. Update the coordinates as well when you can.
 - Add new entities with new unique ids, and constrain them completely.
 - Keep the existing "extrude" unless the request changes it; leaving it out also keeps it.
+- A current_sketch with "bodies" is a part of several solids: answer with all bodies (changed or not), in the same order unless the request adds or removes a body.
 
 EXAMPLE 1
 description: plate 80x50 mm, 5 mm thick, 4 holes of 4 mm diameter, 6 mm from the edges
@@ -967,6 +968,88 @@ bool FindEditTarget(EditTarget *t, std::string *why) {
     return true;
 }
 
+// One body of a part made by this assistant: a sketch group on a coordinate plane (XY, XZ or YZ,
+// the origin either the world origin or a datum point on the plane's axis) and its extrusion.
+struct BodyInfo {
+    hGroup sketch, extrude;
+    bool haveExtrude = false;
+    int axis = 0;                // 0 XY, 1 XZ, 2 YZ
+    double offset = 0;
+};
+
+static bool QuatIs(const Quaternion &q, double w, double x, double y, double z) {
+    return std::fabs(q.w - w) < 1e-9 && std::fabs(q.vx - x) < 1e-9 &&
+           std::fabs(q.vy - y) < 1e-9 && std::fabs(q.vz - z) < 1e-9;
+}
+
+// Recognizes documents that the builder itself produces (so they can be exported and rebuilt).
+// Anything else is refused with a reason.
+bool FindBodies(std::vector<BodyInfo> *out, std::string *why) {
+    out->clear();
+    for(Request &r : SK.request) {
+        if(r.group == Group::HGROUP_REFERENCES && r.type != Request::Type::WORKPLANE &&
+           r.type != Request::Type::DATUM_POINT) {
+            *why = "the reference group contains extra items";
+            return false;
+        }
+    }
+    for(hGroup hg : SK.groupOrder) {
+        Group *g = SK.GetGroup(hg);
+        if(g->h == Group::HGROUP_REFERENCES) continue;
+        if(g->type == Group::Type::DRAWING_WORKPLANE) {
+            BodyInfo b;
+            b.sketch = g->h;
+            if(g->subtype != Group::Subtype::WORKPLANE_BY_POINT_ORTHO) {
+                *why = "a sketch group is not on a coordinate plane";
+                return false;
+            }
+            const Quaternion &q = g->predef.q;
+            if(QuatIs(q, 1, 0, 0, 0)) b.axis = 0;
+            else if(QuatIs(q, Quaternion::From(Vector::From(1, 0, 0), Vector::From(0, 0, 1)).w,
+                           Quaternion::From(Vector::From(1, 0, 0), Vector::From(0, 0, 1)).vx,
+                           Quaternion::From(Vector::From(1, 0, 0), Vector::From(0, 0, 1)).vy,
+                           Quaternion::From(Vector::From(1, 0, 0), Vector::From(0, 0, 1)).vz)) b.axis = 1;
+            else if(QuatIs(q, 0.5, 0.5, 0.5, 0.5)) b.axis = 2;
+            else { *why = "a sketch group is not on the XY, XZ or YZ plane"; return false; }
+            if(g->predef.origin == Request::HREQUEST_REFERENCE_XY.entity(1)) {
+                b.offset = 0;
+            } else {
+                Request *rq = g->predef.origin.isFromRequest()
+                                  ? SK.request.FindByIdNoOops(g->predef.origin.request()) : nullptr;
+                if(!rq || rq->group != Group::HGROUP_REFERENCES || rq->type != Request::Type::DATUM_POINT) {
+                    *why = "a sketch plane is not at an offset on its axis";
+                    return false;
+                }
+                Vector p = SK.GetEntity(g->predef.origin)->PointGetNum();
+                double c[3] = {p.z, p.y, p.x};        // component along the plane's normal axis
+                double other = std::fabs(p.x) + std::fabs(p.y) + std::fabs(p.z) - std::fabs(c[b.axis]);
+                if(other > 1e-6) { *why = "a sketch plane is not at an offset on its axis"; return false; }
+                b.offset = c[b.axis];
+            }
+            out->push_back(b);
+        } else if(g->type == Group::Type::EXTRUDE) {
+            if(out->empty() || out->back().haveExtrude || g->opA != out->back().sketch ||
+               g->meshCombine != Group::CombineAs::UNION) {
+                *why = "the extrusion \"" + g->name + "\" is not a plain union with the sketch before it";
+                return false;
+            }
+            BodyInfo &b = out->back();
+            Vector axisv = b.axis == 0 ? Vector::From(0, 0, 1) : b.axis == 1 ? Vector::From(0, 1, 0)
+                                                                              : Vector::From(1, 0, 0);
+            Vector v = g->ExtrusionGetVector();
+            if(v.Dot(axisv) <= 0 || v.Minus(axisv.ScaledBy(v.Dot(axisv))).Magnitude() > 1e-6) {
+                *why = "an extrusion does not go along the +axis of its plane";
+                return false;
+            }
+            b.extrude = g->h; b.haveExtrude = true;
+        } else {
+            *why = "the document contains a group (\"" + g->name + "\") that this assistant did not make";
+            return false;
+        }
+    }
+    return true;
+}
+
 Status Builder::Build(const Json &root, bool inPlace) {
     bool canUndo = inPlace && SS.GW.undoMenuItem;   // false in the command line tool
     if(canUndo) SS.UndoRemember();
@@ -1229,13 +1312,11 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
 
     EditTarget target;
     bool useTarget0 = false;       // body 0 draws in the existing sketch group
+    bool rewriteAll = false;       // the whole part is rebuilt (several bodies, or other planes)
     if(inPlace) {
         std::string why;
-        if(!FindEditTarget(&target, &why)) {
-            report = "Cannot edit the current document: " + why + ".";
-            return Status::HARD;
-        }
-        if(!needsFresh) {
+        bool simple = FindEditTarget(&target, &why);
+        if(simple && !needsFresh) {
             SK.request.ClearTags();
             SK.constraint.ClearTags();
             for(Request &r : SK.request) if(r.group == target.sketch) r.tag = 1;
@@ -1246,14 +1327,28 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
             SS.GenerateAll(SolveSpaceUI::Generate::ALL);
             useTarget0 = true;
         } else {
-            // Bodies on other planes are added as new groups; only a still empty document allows it.
-            bool blank = !target.haveExtrude;
-            for(Request &r : SK.request) if(r.group == target.sketch) blank = false;
-            if(!blank) {
-                report = "Cannot change the current part into one with several bodies or other planes: "
-                         "start from an empty document.";
+            // Rebuild everything: the document must be one this assistant could have made.
+            std::vector<BodyInfo> infos; std::string why2;
+            if(!FindBodies(&infos, &why2)) {
+                report = "Cannot edit the current document: " + why2 + ".";
                 return Status::HARD;
             }
+            rewriteAll = true;
+            std::vector<hGroup> gone;
+            for(hGroup hg : SK.groupOrder) if(hg != Group::HGROUP_REFERENCES) gone.push_back(hg);
+            SK.request.ClearTags();
+            SK.constraint.ClearTags();
+            for(Request &r : SK.request)
+                if(r.group != Group::HGROUP_REFERENCES || r.type == Request::Type::DATUM_POINT) r.tag = 1;
+            for(Constraint &c : SK.constraint) if(c.group != Group::HGROUP_REFERENCES) c.tag = 1;
+            SK.constraint.RemoveTagged();
+            SK.request.RemoveTagged();
+            SS.GW.activeGroup = Group::HGROUP_REFERENCES;
+            for(hGroup hg : gone) SK.group.RemoveById(hg);
+            target = EditTarget();
+            target.sketch = SS.CreateDefaultDrawingGroup();
+            SS.GW.activeGroup = target.sketch;
+            SS.GenerateAll(SolveSpaceUI::Generate::ALL);
             int ax; double off; std::string w;
             ParsePlane(*bodies[0], &ax, &off, &w);
             useTarget0 = (ax == 0 && off == 0);
@@ -1266,6 +1361,7 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
         useTarget0 = (ax == 0 && off == 0);
         target.sketch = SS.GW.activeGroup;
     }
+    (void)rewriteAll;
 
     dof = 0;
     Status st = Status::OK;
@@ -1312,20 +1408,31 @@ private:
     std::map<uint32_t, char> kinds;
     std::map<uint32_t, int> helperAxis;       // hRequest.v of hidden axis helpers -> 0 (x) / 1 (y)
     hGroup sketch;
+    hEntity originPt, originPt2;              // the plane origin of the body being exported (two names for it)
+    bool IsOrigin(hEntity e) const { return e == originPt || e == originPt2; }
+    int nl = 0, nc = 0, na = 0;               // id counters, shared by all bodies so ids stay unique
+    bool ExportBody(const BodyInfo &b, std::string *out);
 
     bool Unsupported(const std::string &s) { if(why.empty()) why = s; return false; }
     bool Point(hEntity e, std::string *out);
     bool Whole(hEntity e, std::string *out);
     void FindHelpers();
     bool ExportConstraint(const Constraint &c, std::string *out);
+    // [x,y] of a point in the sketch plane of the body that is being exported.
     std::string Pt(hEntity e) {
         Vector p = SK.GetEntity(e)->PointGetNum();
-        return "[" + Num9(p.x) + "," + Num9(p.y) + "]";
+        Entity *wp = SK.GetEntity(SK.GetGroup(sketch)->activeWorkplane);
+        EntityBase *nm = wp->Normal();
+        p = p.Minus(wp->WorkplaneGetOffset());
+        double x = p.Dot(nm->NormalU()), y = p.Dot(nm->NormalV());
+        if(std::fabs(x) < 1e-9) x = 0;
+        if(std::fabs(y) < 1e-9) y = 0;
+        return "[" + Num9(x) + "," + Num9(y) + "]";
     }
 };
 
 bool Exporter::Point(hEntity e, std::string *out) {
-    if(e == Request::HREQUEST_REFERENCE_XY.entity(1)) { *out = "ORIGIN"; return true; }
+    if(IsOrigin(e)) { *out = "ORIGIN"; return true; }
     auto it = ids.find(e.request().v);
     if(it == ids.end() || !e.isFromRequest()) return false;
     int idx = (int)(e.v & 0xffff);
@@ -1360,8 +1467,8 @@ void Exporter::FindHelpers() {
             for(hEntity e : refs) if(e.v && e.isFromRequest() && e.request() == r.h) touches = true;
             if(!touches) continue;
             if(c.type == Constraint::Type::POINTS_COINCIDENT &&
-               ((c.ptA == r.h.entity(1) && c.ptB == Request::HREQUEST_REFERENCE_XY.entity(1)) ||
-                (c.ptB == r.h.entity(1) && c.ptA == Request::HREQUEST_REFERENCE_XY.entity(1)))) origin = true;
+               ((c.ptA == r.h.entity(1) && IsOrigin(c.ptB)) ||
+                (c.ptB == r.h.entity(1) && IsOrigin(c.ptA)))) origin = true;
             else if((c.type == Constraint::Type::HORIZONTAL || c.type == Constraint::Type::VERTICAL) &&
                     c.entityA == r.h.entity(0)) { hv = true; dir = (c.type == Constraint::Type::HORIZONTAL) ? 0 : 1; }
             else if(c.type == Constraint::Type::PT_PT_DISTANCE && std::fabs(c.valA - 1) < 1e-9 &&
@@ -1440,14 +1547,12 @@ bool Exporter::ExportConstraint(const Constraint &c, std::string *out) {
                        std::to_string((int)c.type) + ")");
 }
 
-bool Exporter::Export() {
-    EditTarget t;
-    if(!FindEditTarget(&t, &why)) { why = "Cannot edit the current document: " + why + "."; return false; }
+bool Exporter::ExportBody(const BodyInfo &t, std::string *out) {
     sketch = t.sketch;
-    SS.GenerateAll(SolveSpaceUI::Generate::ALL);
+    originPt  = sketch.entity(2);
+    originPt2 = (t.axis == 0 && t.offset == 0) ? Request::HREQUEST_REFERENCE_XY.entity(1) : originPt;
     FindHelpers();
 
-    int nl = 0, nc = 0, na = 0;
     std::string ents, cons;
     for(Request &r : SK.request) {
         if(r.group != sketch || helperAxis.count(r.h.v)) continue;
@@ -1488,17 +1593,51 @@ bool Exporter::Export() {
             cons += (cons.empty() ? "" : ",") + o;
         }
     }
-    if(!why.empty()) { why = "Cannot edit the current sketch: " + why + "."; return false; }
+    if(!why.empty()) return false;
 
-    json = "{\"entities\":[" + ents + "],\"constraints\":[" + cons + "]";
+    static const char *planes[3] = {"XY", "XZ", "YZ"};
+    std::string j = "{";
+    if(t.axis != 0 || t.offset != 0) {
+        j += std::string("\"plane\":\"") + planes[t.axis] + "\",";
+        if(t.offset != 0) j += "\"offset\":" + Num9(t.offset) + ",";
+    }
+    j += "\"entities\":[" + ents + "],\"constraints\":[" + cons + "]";
     if(t.haveExtrude) {
         Group *eg = SK.GetGroup(t.extrude);
         double depth = eg->ExtrusionGetVector().Magnitude() * 2;
-        json += ",\"extrude\":{\"depth\":" + Num9(depth);
-        if(eg->subtype == Group::Subtype::TWO_SIDED) json += ",\"symmetric\":true";
-        json += "}";
+        j += ",\"extrude\":{\"depth\":" + Num9(depth);
+        if(eg->subtype == Group::Subtype::TWO_SIDED) j += ",\"symmetric\":true";
+        j += "}";
     }
-    json += "}";
+    *out = j + "}";
+    return true;
+}
+
+bool Exporter::Export() {
+    std::vector<BodyInfo> bodies;
+    if(!FindBodies(&bodies, &why)) { why = "Cannot edit the current document: " + why + "."; return false; }
+    SS.GenerateAll(SolveSpaceUI::Generate::ALL);
+
+    // Empty sketch groups (the untouched default one) are not bodies; a blank document is one empty body.
+    std::vector<BodyInfo> used;
+    for(const BodyInfo &b : bodies) {
+        bool empty = !b.haveExtrude;
+        for(Request &r : SK.request) if(r.group == b.sketch) empty = false;
+        if(!empty) used.push_back(b);
+    }
+    if(used.empty()) used.push_back(bodies.empty() ? BodyInfo() : bodies[0]);
+    if(bodies.empty()) { why = "Cannot edit the current document: no sketch group."; return false; }
+
+    std::vector<std::string> parts;
+    for(const BodyInfo &b : used) {
+        std::string p;
+        if(!ExportBody(b, &p)) { why = "Cannot edit the current sketch: " + why + "."; return false; }
+        parts.push_back(p);
+    }
+    if(parts.size() == 1) { json = parts[0]; return true; }
+    json = "{\"bodies\":[";
+    for(size_t i = 0; i < parts.size(); i++) json += (i ? "," : "") + parts[i];
+    json += "]}";
     return true;
 }
 

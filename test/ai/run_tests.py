@@ -675,20 +675,76 @@ class TestPlanesAndBodies(Work):
         text = Path(self.f("two.slvs")).read_bytes().decode("utf-8", "replace")
         self.assertEqual(text.count("Group.type=5001"), 2)   # default sketch (body 0) + the YZ plane group
 
-    def test_changing_an_existing_sketch_into_bodies_is_refused(self):
-        self.build(self.body("XY", ident="A"), name="base")
-        r, rep = self.build({"bodies": [self.body("XY", ident="A"), self.body("XZ", 5, ident="B")]}, name="again",
-                            base=self.f("base.slvs"))
-        self.assertEqual(rep["status"], "failed")
-        self.assertIn("empty document", rep["report"])
-        r, rep = self.build(self.body("XZ", 5, ident="B"), name="again2", base=self.f("base.slvs"))
-        self.assertEqual(rep["status"], "failed")
+    def roundtrip(self, js, name):
+        """build js, export the document, rebuild the exported JSON in place: same part?"""
+        _, a = self.build(js, name=name)
+        self.assertEqual(a["status"], "ok", a["report"])
+        exported = self.sketch_of(self.f(name + ".slvs"))
+        _, b = self.build(None, name=name + "_again", base=self.f(name + ".slvs"), text=exported)
+        self.assertEqual(b["status"], "ok", b["report"])
+        self.assertEqual(b["dof"], 0)
+        for x, y in zip(a["bbox"], b["bbox"]):
+            self.assertAlmostEqual(x, y, delta=0.01)
+        self.assertAlmostEqual(a["volume"], b["volume"], delta=1)
+        return exported
 
-    def test_multi_body_document_is_not_edited_blindly(self):
-        self.build({"bodies": [self.body("XY", ident="A"), self.body("XZ", 5, ident="B")]}, name="two")
-        r = ai(["--edit", self.f("two.slvs"), "--print-sketch"])
+    def test_multi_body_part_exports_and_rebuilds_identically(self):
+        exported = self.roundtrip({"bodies": [self.body("XY", ident="A"), self.body("XZ", 5, ident="B"),
+                                              self.body("YZ", 80, ident="C")]}, "three")
+        ex = json.loads(exported)
+        self.assertEqual([b.get("plane", "XY") for b in ex["bodies"]], ["XY", "XZ", "YZ"])
+        self.assertEqual([b.get("offset", 0) for b in ex["bodies"]], [0, 5, 80])
+        ids = [e["id"] for b in ex["bodies"] for e in b["entities"]]
+        self.assertEqual(len(ids), len(set(ids)))           # ids stay unique over all bodies
+
+    def test_the_desk_exports_and_rebuilds(self):
+        self.roundtrip(json.loads(EXAMPLES["desk_four_planes"]["sketch_json"]), "desk")
+
+    def test_single_sketch_on_another_plane_exports_at_top_level(self):
+        exported = self.roundtrip(self.body("YZ", 30, ident="B"), "yz")
+        ex = json.loads(exported)
+        self.assertNotIn("bodies", ex)
+        self.assertEqual((ex["plane"], ex["offset"]), ("YZ", 30))
+
+    def test_every_example_round_trips_as_a_bodies_part(self):
+        for name in ("desk_four_planes", "l_bracket_xz"):
+            with self.subTest(name):
+                self.roundtrip(json.loads(EXAMPLES[name]["sketch_json"]), "rt_" + name)
+
+    def test_changing_a_simple_part_into_bodies_and_back(self):
+        self.build(self.body("XY", ident="A"), name="base")
+        two = {"bodies": [self.body("XY", ident="A"), self.body("XZ", 5, ident="B")]}
+        r, rep = self.build(two, name="two", base=self.f("base.slvs"))
+        self.assertEqual(rep["status"], "ok", rep["report"])
+        self.assertEqual(json.loads(self.sketch_of(self.f("two.slvs")))["bodies"][1]["plane"], "XZ")
+        # and back to a single plain sketch
+        r, rep = self.build(self.body("XY", w=70, ident="A"), name="one", base=self.f("two.slvs"))
+        self.assertEqual(rep["status"], "ok", rep["report"])
+        self.assertNotIn("bodies", json.loads(self.sketch_of(self.f("one.slvs"))))
+        self.assertAlmostEqual(rep["bbox"][0], 70, delta=0.01)
+
+    def test_llm_changes_a_multi_body_part(self):
+        _, first = self.build({"bodies": [self.body("XY", ident="A"), self.body("YZ", 70, ident="B")]}, name="two")
+        cur = self.sketch_of(self.f("two.slvs"))
+        changed = json.loads(cur)
+        for c in changed["bodies"][0]["constraints"]:          # base 60 -> 90 wide
+            if c.get("value") == 60: c["value"] = 90
+        for e in changed["bodies"][0]["entities"]:
+            for k in ("p1", "p2"):
+                if e[k][0] == 60: e[k][0] = 90
+        self.srv = FakeLLM([json.dumps(changed)])
+        r = self.llm(edit=self.f("two.slvs"), prompt="make the base 90 wide")
+        self.assertEqual(r.returncode, 0, r.err)
+        sent = self.srv.requests[0]["messages"][-1]["content"]
+        self.assertIn('"bodies"', sent)                       # the model saw all bodies
+        self.assertEqual(self.report()["status"], "ok", self.report())
+        self.assertAlmostEqual(self.report()["bbox"][0], 90, delta=0.01)    # the base is wider
+        self.assertAlmostEqual(self.report()["bbox"][1], 60, delta=0.01)    # the YZ body spans 60 in Y
+
+    def test_foreign_documents_are_still_refused(self):
+        # a sketch with a spline is not editable, with or without several planes
+        r = ai(["--edit", self.f("none.slvs"), "--print-sketch"])
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("Cannot edit", r.err)
 
     def test_llm_can_answer_with_bodies(self):
         self.srv = FakeLLM([json.dumps({"bodies": [self.body("XY", ident="A"), self.body("YZ", 70, ident="B")]})])
