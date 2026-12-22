@@ -86,7 +86,7 @@ also on LLM errors.
 ## Tests
 
 ```sh
-python3 test/ai/run_tests.py build/bin/solvespace-cli             # 53 tests, no model needed
+python3 test/ai/run_tests.py build/bin/solvespace-cli             # 54 tests, no model needed
 python3 test/ai/check_prompt_examples.py build/bin/solvespace-cli # prompt examples really build
 python3 test/ai/fake_llm.py --port 11500 --reply good.json        # fake model for the GUI
 ```

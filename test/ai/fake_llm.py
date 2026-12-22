@@ -32,9 +32,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class FakeLLM:
     def __init__(self, replies, port=0, delay=0.0, status=200, key=None, models=("fake-model", "other-model"),
-                 log=None, fail_first=None, max_context=None, retry_after=None):
+                 log=None, fail_first=None, max_context=None, retry_after=None, finish_reason="stop"):
         self.replies = list(replies) or ["{}"]
         self.delay, self.status, self.key, self.models, self.log = delay, status, key, list(models), log
+        self.finish_reason = finish_reason  # "length" simulates an answer cut off by max_tokens
         self.max_context = max_context  # simulate a small model: bigger requests are answered with HTTP 400
         self.retry_after = retry_after  # seconds, sent as Retry-After with error answers
         self.inflight = 0               # requests being answered right now
@@ -107,7 +108,7 @@ class FakeLLM:
                 path = self.path.rstrip("/")
                 if path == "/v1/chat/completions":
                     return self._send(200, {"id": "fake", "object": "chat.completion", "choices": [
-                        {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}]})
+                        {"index": 0, "finish_reason": outer.finish_reason, "message": {"role": "assistant", "content": text}}]})
                 if path == "/api/chat":
                     return self._send(200, {"model": body.get("model"), "done": True,
                                             "message": {"role": "assistant", "content": text}})

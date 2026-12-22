@@ -376,8 +376,17 @@ bool LlmChatOnce(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::st
     Json j; std::string perr;
     if(!JsonParser(resp).Parse(&j, &perr)) { *err = "bad LLM response: " + perr; return false; }
     const Json *m = nullptr;
-    if(ollama) m = j.Get("message");
-    else if(const Json *ch = j.Get("choices")) { if(ch->t == Json::ARR && !ch->a.empty()) m = ch->a[0].Get("message"); }
+    const Json *fin = nullptr;
+    if(ollama) { m = j.Get("message"); fin = j.Get("done_reason"); }
+    else if(const Json *ch = j.Get("choices")) {
+        if(ch->t == Json::ARR && !ch->a.empty()) { m = ch->a[0].Get("message"); fin = ch->a[0].Get("finish_reason"); }
+    }
+    if(fin && fin->t == Json::STR && fin->s == "length") {
+        *err = "the answer was cut off after the output allowance"
+               + (opt.maxOutputTokens > 0 ? " (" + std::to_string(opt.maxOutputTokens) + " tokens)" : std::string())
+               + ": raise --context (GUI: context setting) or ask for a simpler part";
+        return false;
+    }
     const Json *c = m ? m->Get("content") : nullptr;
     if(!c || c->t != Json::STR) { *err = "LLM response has no message content"; return false; }
     *content = c->s;
@@ -1584,7 +1593,7 @@ static int MessageTokens(const std::vector<AiChatMessage> &m) {
 // sketch that was sent (plus what the change adds).
 static int OutputReserve(const AiOptions &opt, const std::string &currentSketch) {
     int ctx = std::max(opt.contextTokens, 512);
-    int r = std::max(512, std::min(2048, ctx / 4));
+    int r = std::max(512, std::min(6000, ctx / 3));
     if(!currentSketch.empty()) r = std::max(r, (int)(AiEstimateTokens(currentSketch) * 1.3) + 256);
     return r;
 }

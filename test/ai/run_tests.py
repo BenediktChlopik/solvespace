@@ -526,6 +526,13 @@ class TestSmallContextAndManyAgents(Work):
         self.assertEqual(r.returncode, 0, r.err)
         self.assertEqual(self.report()["bbox"][0], 90)
 
+    def test_cut_off_answer_is_reported_not_retried_as_garbage(self):
+        self.srv = FakeLLM([PLATE[:60]], finish_reason="length")
+        r = self.chat([], retries="3")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cut off", r.err)
+        self.assertEqual(len(self.srv.requests), 1)
+
     def test_failures_are_machine_readable(self):
         self.srv = FakeLLM([PLATE], status=500)
         self.chat([])
