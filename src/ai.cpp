@@ -408,9 +408,13 @@ public:
     bool solid = false;
     double bbox[3] = {0, 0, 0};
     double volume = 0;
-    Status Build(const Json &root);
+    // inPlace: rewrite the active sketch (and its extrusion) of the open document instead
+    // of starting a new one. One undo step is recorded (when running in the GUI); on a hard
+    // failure the document is restored.
+    Status Build(const Json &root, bool inPlace = false);
 
 private:
+    Status BuildImpl(const Json &root, bool inPlace);
     std::map<std::string, Obj> objs;
     std::map<uint32_t, int> constraintIndex;   // hConstraint.v -> index in JSON
     std::vector<std::string> problems;
@@ -667,9 +671,76 @@ void Builder::AddConstraint(const Json &c, int idx) {
     }
 }
 
-Status Builder::Build(const Json &root) {
-    SS.NewFile();
-    SS.AfterNewFile();
+// Which sketch group (and extrusion) an in-place edit applies to. Refuses documents
+// with anything else in them, because those parts could depend on what gets rewritten.
+struct EditTarget {
+    hGroup sketch, extrude;
+    bool haveExtrude = false;
+};
+
+bool FindEditTarget(EditTarget *t, std::string *why) {
+    hGroup active = SS.GW.activeGroup;
+    Group *ag = SK.group.FindByIdNoOops(active);
+    if(!ag) { *why = "no active group"; return false; }
+    hGroup sk = active;
+    if(ag->type == Group::Type::EXTRUDE) sk = ag->opA;
+    Group *g = SK.group.FindByIdNoOops(sk);
+    if(!g || g->type != Group::Type::DRAWING_WORKPLANE ||
+       g->subtype != Group::Subtype::WORKPLANE_BY_POINT_ORTHO ||
+       g->predef.origin != Request::HREQUEST_REFERENCE_XY.entity(1) ||
+       std::fabs(g->predef.q.w - 1) > 1e-9 || std::fabs(g->predef.q.vx) > 1e-9 ||
+       std::fabs(g->predef.q.vy) > 1e-9 || std::fabs(g->predef.q.vz) > 1e-9) {
+        *why = "the active group is not a sketch in the XY plane";
+        return false;
+    }
+    t->sketch = sk;
+    for(Group &o : SK.group) {
+        if(o.h == Group::HGROUP_REFERENCES || o.h == sk) continue;
+        if(o.type == Group::Type::EXTRUDE && o.opA == sk && !t->haveExtrude) {
+            t->extrude = o.h; t->haveExtrude = true;
+            continue;
+        }
+        *why = "the document contains other groups (\"" + o.name +
+               "\"); only a single sketch with at most one extrusion can be edited";
+        return false;
+    }
+    return true;
+}
+
+Status Builder::Build(const Json &root, bool inPlace) {
+    bool canUndo = inPlace && SS.GW.undoMenuItem;   // false in the command line tool
+    if(canUndo) SS.UndoRemember();
+    Status st = BuildImpl(root, inPlace);
+    if(st == Status::HARD && canUndo) {
+        // Put the document back the way it was, without leaving a redo entry behind.
+        SS.UndoUndo();
+        SS.UndoClearStack(&SS.redo);
+        SS.UndoEnableMenus();
+    }
+    return st;
+}
+
+Status Builder::BuildImpl(const Json &root, bool inPlace) {
+    EditTarget target;
+    if(inPlace) {
+        std::string why;
+        if(!FindEditTarget(&target, &why)) {
+            report = "Cannot edit the current document: " + why + ".";
+            return Status::HARD;
+        }
+        SK.request.ClearTags();
+        SK.constraint.ClearTags();
+        for(Request &r : SK.request) if(r.group == target.sketch) r.tag = 1;
+        for(Constraint &c : SK.constraint) if(c.group == target.sketch) c.tag = 1;
+        SK.constraint.RemoveTagged();
+        SK.request.RemoveTagged();
+        SS.GW.activeGroup = target.sketch;
+        SS.GenerateAll(SolveSpaceUI::Generate::ALL);
+    } else {
+        SS.NewFile();
+        SS.AfterNewFile();
+    }
+    const hGroup sketchGroup = SS.GW.activeGroup;
     objs.clear(); constraintIndex.clear(); problems.clear();
     haveAxis[0] = haveAxis[1] = false;
 
@@ -694,7 +765,7 @@ Status Builder::Build(const Json &root) {
     }
 
     SS.GenerateAll(SolveSpaceUI::Generate::ALL, /*andFindFree=*/true);
-    Group *sk = SK.GetGroup(SS.GW.activeGroup);
+    Group *sk = SK.GetGroup(sketchGroup);
     SolveResult how = sk->solved.how;
     dof = sk->solved.dof;
 
@@ -724,43 +795,55 @@ Status Builder::Build(const Json &root) {
         st = Status::SOFT;
     }
 
-    // Optional extrusion, using SolveSpace's own extrude group.
+    // Optional extrusion, using SolveSpace's own extrude group. When editing, an existing
+    // extrusion is reused (and kept if the answer has no "extrude").
     std::string summary = "sketch ok";
-    if(const Json *ex = root.Get("extrude")) {
-        double depth = 0;
+    const Json *ex = root.Get("extrude");
+    double depth = 0;
+    bool symmetric = false;
+    if(ex) {
         if(ex->t != Json::OBJ || !Num(ex->Get("depth"), &depth, 1e-6, MAX_COORD)) {
             report = "\"extrude\" needs {\"depth\": number > 0}.";
             return Status::HARD;
         }
         const Json *sym = ex->Get("symmetric");
-        bool symmetric = sym && sym->t == Json::BOOL && sym->b;
+        symmetric = sym && sym->t == Json::BOOL && sym->b;
+    }
+    if(ex || target.haveExtrude) {
+        hGroup eg;
+        Vector n = SK.GetEntity(SK.GetGroup(sketchGroup)->activeWorkplane)->Normal()->NormalN();
+        if(target.haveExtrude) {
+            eg = target.extrude;
+            if(ex) SK.GetGroup(eg)->subtype = symmetric ? Group::Subtype::TWO_SIDED
+                                                        : Group::Subtype::ONE_SIDED;
+        } else {
+            Group g = {};
+            g.visible = true;
+            g.color   = RGBi(100, 100, 100);
+            g.scale   = 1;
+            g.type    = Group::Type::EXTRUDE;
+            g.opA     = sketchGroup;
+            g.predef.entityB = SK.GetGroup(sketchGroup)->activeWorkplane;
+            g.subtype = symmetric ? Group::Subtype::TWO_SIDED : Group::Subtype::ONE_SIDED;
+            g.name    = C_("group-name", "extrude");
 
-        Vector n = SK.GetEntity(SS.GW.ActiveWorkplane())->Normal()->NormalN();
-        Group g = {};
-        g.visible = true;
-        g.color   = RGBi(100, 100, 100);
-        g.scale   = 1;
-        g.type    = Group::Type::EXTRUDE;
-        g.opA     = SS.GW.activeGroup;
-        g.predef.entityB = SS.GW.ActiveWorkplane();
-        g.subtype = symmetric ? Group::Subtype::TWO_SIDED : Group::Subtype::ONE_SIDED;
-        g.name    = C_("group-name", "extrude");
-
-        bool afterActive = false;
-        for(hGroup hg : SK.groupOrder) {
-            Group *gi = SK.GetGroup(hg);
-            if(afterActive) gi->order += 1;
-            if(gi->h == SS.GW.activeGroup) { g.order = gi->order + 1; afterActive = true; }
+            bool afterActive = false;
+            for(hGroup hg : SK.groupOrder) {
+                Group *gi = SK.GetGroup(hg);
+                if(afterActive) gi->order += 1;
+                if(gi->h == sketchGroup) { g.order = gi->order + 1; afterActive = true; }
+            }
+            SK.group.AddAndAssignId(&g);
+            eg = g.h;
         }
-        SK.group.AddAndAssignId(&g);
-        SS.GW.activeGroup = g.h;
+        SS.GW.activeGroup = eg;
         SS.GenerateAll();
-        Group *gg = SK.GetGroup(g.h);
+        Group *gg = SK.GetGroup(eg);
         // The group spans 2x its vector (0..2 one-sided, -1..1 two-sided).
-        gg->ExtrusionForceVectorTo(n.ScaledBy(depth / 2));
+        if(ex) gg->ExtrusionForceVectorTo(n.ScaledBy(depth / 2));
         SS.MarkGroupDirty(gg->h);
         SS.GenerateAll();
-        gg = SK.GetGroup(g.h);
+        gg = SK.GetGroup(eg);
 
         // Verify that a solid came out, and report its size.
         if(gg->thisShell.IsEmpty()) {
@@ -793,6 +876,213 @@ Status Builder::Build(const Json &root) {
     return st;
 }
 
+//-----------------------------------------------------------------------------
+// SolveSpace model -> JSON (so the model can be asked to change an existing sketch)
+//-----------------------------------------------------------------------------
+std::string Num9(double v) {
+    char b[40];
+    snprintf(b, sizeof b, "%.9g", std::fabs(v) < 1e-9 ? 0.0 : v);
+    return b;
+}
+
+class Exporter {
+public:
+    std::string json, why;
+    bool Export();
+
+private:
+    std::map<uint32_t, std::string> ids;      // hRequest.v -> "L1"
+    std::map<uint32_t, char> kinds;
+    std::map<uint32_t, int> helperAxis;       // hRequest.v of hidden axis helpers -> 0 (x) / 1 (y)
+    hGroup sketch;
+
+    bool Unsupported(const std::string &s) { if(why.empty()) why = s; return false; }
+    bool Point(hEntity e, std::string *out);
+    bool Whole(hEntity e, std::string *out);
+    void FindHelpers();
+    bool ExportConstraint(const Constraint &c, std::string *out);
+    std::string Pt(hEntity e) {
+        Vector p = SK.GetEntity(e)->PointGetNum();
+        return "[" + Num9(p.x) + "," + Num9(p.y) + "]";
+    }
+};
+
+bool Exporter::Point(hEntity e, std::string *out) {
+    if(e == Request::HREQUEST_REFERENCE_XY.entity(1)) { *out = "ORIGIN"; return true; }
+    auto it = ids.find(e.request().v);
+    if(it == ids.end() || !e.isFromRequest()) return false;
+    int idx = (int)(e.v & 0xffff);
+    char k = kinds[e.request().v];
+    const char *sub = nullptr;
+    if(k == 'L') sub = (idx == 1) ? "p1" : (idx == 2) ? "p2" : nullptr;
+    else if(k == 'C') sub = (idx == 1) ? "c" : nullptr;
+    else if(k == 'A') sub = (idx == 1) ? "c" : (idx == 2) ? "p1" : (idx == 3) ? "p2" : nullptr;
+    if(!sub) return false;
+    *out = it->second + "." + sub;
+    return true;
+}
+
+bool Exporter::Whole(hEntity e, std::string *out) {
+    auto it = ids.find(e.request().v);
+    if(!e.v || it == ids.end() || (e.v & 0xffff) != 0) return false;
+    *out = it->second;
+    return true;
+}
+
+// The builder creates a hidden, fully constrained construction line along x or y to
+// measure signed distances against. Recognize those so they are not exported as geometry.
+void Exporter::FindHelpers() {
+    for(Request &r : SK.request) {
+        if(r.group != sketch || r.type != Request::Type::LINE_SEGMENT || !r.construction) continue;
+        bool origin = false, dist1 = false, hv = false, other = false;
+        int dir = -1;
+        for(Constraint &c : SK.constraint) {
+            if(c.group != sketch) continue;
+            hEntity refs[4] = {c.ptA, c.ptB, c.entityA, c.entityB};
+            bool touches = false;
+            for(hEntity e : refs) if(e.v && e.isFromRequest() && e.request() == r.h) touches = true;
+            if(!touches) continue;
+            if(c.type == Constraint::Type::POINTS_COINCIDENT &&
+               ((c.ptA == r.h.entity(1) && c.ptB == Request::HREQUEST_REFERENCE_XY.entity(1)) ||
+                (c.ptB == r.h.entity(1) && c.ptA == Request::HREQUEST_REFERENCE_XY.entity(1)))) origin = true;
+            else if((c.type == Constraint::Type::HORIZONTAL || c.type == Constraint::Type::VERTICAL) &&
+                    c.entityA == r.h.entity(0)) { hv = true; dir = (c.type == Constraint::Type::HORIZONTAL) ? 0 : 1; }
+            else if(c.type == Constraint::Type::PT_PT_DISTANCE && std::fabs(c.valA - 1) < 1e-9 &&
+                    c.ptA == r.h.entity(1) && c.ptB == r.h.entity(2)) dist1 = true;
+            else if(c.type == Constraint::Type::PROJ_PT_DISTANCE && c.entityA == r.h.entity(0)) { /* use */ }
+            else other = true;
+        }
+        if(origin && hv && dist1 && !other) helperAxis[r.h.v] = dir;
+    }
+}
+
+bool Exporter::ExportConstraint(const Constraint &c, std::string *out) {
+    using CT = Constraint::Type;
+    std::string a, b, t;
+    auto fin = [&](const std::string &type, const std::string &x, const std::string &y,
+                   bool hasV, double v) {
+        std::string o = "{\"type\":\"" + type + "\",\"a\":\"" + x + "\"";
+        if(!y.empty()) o += ",\"b\":\"" + y + "\"";
+        if(hasV) o += ",\"value\":" + Num9(v);
+        *out = o + "}";
+        return true;
+    };
+    if(c.reference) return Unsupported("it has a reference dimension");
+    if(c.workplane != SK.GetGroup(sketch)->activeWorkplane)
+        return Unsupported("a constraint lies in another workplane");
+    switch(c.type) {
+        case CT::POINTS_COINCIDENT:
+            if(Point(c.ptA, &a) && Point(c.ptB, &b)) return fin("coincident", a, b, false, 0);
+            break;
+        case CT::PT_ON_LINE: case CT::PT_ON_CIRCLE:
+            if(Point(c.ptA, &a) && Whole(c.entityA, &b)) return fin("coincident", a, b, false, 0);
+            break;
+        case CT::HORIZONTAL: case CT::VERTICAL: {
+            const char *n = (c.type == CT::HORIZONTAL) ? "horizontal" : "vertical";
+            if(c.entityA.v && Whole(c.entityA, &a)) return fin(n, a, "", false, 0);
+            if(Point(c.ptA, &a) && Point(c.ptB, &b)) return fin(n, a, b, false, 0);
+            break;
+        }
+        case CT::PARALLEL: case CT::PERPENDICULAR:
+            if(Whole(c.entityA, &a) && Whole(c.entityB, &b))
+                return fin(c.type == CT::PARALLEL ? "parallel" : "perpendicular", a, b, false, 0);
+            break;
+        case CT::EQUAL_LENGTH_LINES: case CT::EQUAL_RADIUS:
+            if(Whole(c.entityA, &a) && Whole(c.entityB, &b)) return fin("equal", a, b, false, 0);
+            break;
+        case CT::PT_PT_DISTANCE:
+            if(c.valA > 0 && Point(c.ptA, &a) && Point(c.ptB, &b)) return fin("distance", a, b, true, c.valA);
+            break;
+        case CT::PT_LINE_DISTANCE:
+            if(c.valA > 0 && Point(c.ptA, &a) && Whole(c.entityA, &b)) return fin("distance", a, b, true, c.valA);
+            break;
+        case CT::PROJ_PT_DISTANCE: {
+            auto h = helperAxis.find(c.entityA.request().v);
+            // the builder stores (b, a) to get b - a, so swap back
+            if(c.entityA.v && h != helperAxis.end() && Point(c.ptB, &a) && Point(c.ptA, &b))
+                return fin(h->second == 0 ? "distance_x" : "distance_y", a, b, true, c.valA);
+            break;
+        }
+        case CT::DIAMETER:
+            if(c.valA > 0 && Whole(c.entityA, &a)) return fin("diameter", a, "", true, c.valA);
+            break;
+        case CT::ANGLE:
+            if(!c.other && Whole(c.entityA, &a) && Whole(c.entityB, &b)) return fin("angle", a, b, true, c.valA);
+            break;
+        case CT::AT_MIDPOINT:
+            if(Point(c.ptA, &a) && Whole(c.entityA, &b)) return fin("midpoint", a, b, false, 0);
+            break;
+        case CT::WHERE_DRAGGED:
+            if(Point(c.ptA, &a)) return fin("fix", a, "", false, 0);
+            break;
+        default: break;
+    }
+    return Unsupported("it uses a constraint that the assistant cannot represent (type " +
+                       std::to_string((int)c.type) + ")");
+}
+
+bool Exporter::Export() {
+    EditTarget t;
+    if(!FindEditTarget(&t, &why)) { why = "Cannot edit the current document: " + why + "."; return false; }
+    sketch = t.sketch;
+    SS.GenerateAll(SolveSpaceUI::Generate::ALL);
+    FindHelpers();
+
+    int nl = 0, nc = 0, na = 0;
+    std::string ents, cons;
+    for(Request &r : SK.request) {
+        if(r.group != sketch || helperAxis.count(r.h.v)) continue;
+        std::string id, o;
+        if(r.workplane != SK.GetGroup(sketch)->activeWorkplane) { Unsupported("an entity lies in another workplane"); break; }
+        if(r.type == Request::Type::LINE_SEGMENT) {
+            id = "L" + std::to_string(++nl); kinds[r.h.v] = 'L';
+            o = "{\"id\":\"" + id + "\",\"type\":\"line\",\"p1\":" + Pt(r.h.entity(1)) + ",\"p2\":" + Pt(r.h.entity(2));
+        } else if(r.type == Request::Type::CIRCLE) {
+            id = "C" + std::to_string(++nc); kinds[r.h.v] = 'C';
+            o = "{\"id\":\"" + id + "\",\"type\":\"circle\",\"center\":" + Pt(r.h.entity(1)) +
+                ",\"r\":" + Num9(SK.GetEntity(r.h.entity(64))->DistanceGetNum());
+        } else if(r.type == Request::Type::ARC_OF_CIRCLE) {
+            id = "A" + std::to_string(++na); kinds[r.h.v] = 'A';
+            o = "{\"id\":\"" + id + "\",\"type\":\"arc\",\"center\":" + Pt(r.h.entity(1)) + ",\"p1\":" +
+                Pt(r.h.entity(2)) + ",\"p2\":" + Pt(r.h.entity(3));
+        } else {
+            Unsupported("it contains an entity type the assistant cannot represent (request type " +
+                        std::to_string((int)r.type) + ")");
+            break;
+        }
+        if(r.construction) o += ",\"construction\":true";
+        ids[r.h.v] = id;
+        ents += (ents.empty() ? "" : ",") + o + "}";
+    }
+    if(why.empty()) {
+        for(Constraint &c : SK.constraint) {
+            if(c.group != sketch) continue;
+            // constraints that only serve a hidden axis helper
+            hEntity refs[4] = {c.ptA, c.ptB, c.entityA, c.entityB};
+            bool onHelper = false;
+            for(hEntity e : refs)
+                if(e.v && e.isFromRequest() && helperAxis.count(e.request().v) &&
+                   c.type != Constraint::Type::PROJ_PT_DISTANCE) onHelper = true;
+            if(onHelper) continue;
+            std::string o;
+            if(!ExportConstraint(c, &o)) break;
+            cons += (cons.empty() ? "" : ",") + o;
+        }
+    }
+    if(!why.empty()) { why = "Cannot edit the current sketch: " + why + "."; return false; }
+
+    json = "{\"entities\":[" + ents + "],\"constraints\":[" + cons + "]";
+    if(t.haveExtrude) {
+        Group *eg = SK.GetGroup(t.extrude);
+        double depth = eg->ExtrusionGetVector().Magnitude() * 2;
+        json += ",\"extrude\":{\"depth\":" + Num9(depth);
+        if(eg->subtype == Group::Subtype::TWO_SIDED) json += ",\"symmetric\":true";
+        json += "}";
+    }
+    json += "}";
+    return true;
+}
+
 bool ReadTextFile(const std::string &path, std::string *out) {
     std::ifstream f(path, std::ios::binary);
     if(!f) return false;
@@ -814,7 +1104,7 @@ void SetReport(Status st, const std::string &text, const Builder *b) {
     gLastReport = r;
 }
 
-Status BuildFromText(const std::string &jsonText, std::string *report) {
+Status BuildFromText(const std::string &jsonText, std::string *report, bool inPlace = false) {
     Json root; std::string perr;
     if(!JsonParser(jsonText).Parse(&root, &perr)) {
         *report = "Invalid JSON: " + perr + ". Answer with one valid JSON object only.";
@@ -822,7 +1112,7 @@ Status BuildFromText(const std::string &jsonText, std::string *report) {
         return Status::HARD;
     }
     Builder b;
-    Status st = b.Build(root);
+    Status st = b.Build(root, inPlace);
     *report = b.report;
     SetReport(st, *report, &b);
     return st;
@@ -839,6 +1129,14 @@ bool Save(const std::string &outPath) {
 //-----------------------------------------------------------------------------
 // Public API
 //-----------------------------------------------------------------------------
+bool AiExportSketch(std::string *json, std::string *why) {
+    Exporter e;
+    if(!e.Export()) { *why = e.why; return false; }
+    if(e.json.find("\"entities\":[]") != std::string::npos) *json = "";   // blank document
+    else *json = e.json;
+    return true;
+}
+
 const AiReport &AiLastReport() { return gLastReport; }
 
 std::string AiReportToJson(const AiReport &r) {
@@ -854,25 +1152,46 @@ std::string AiReportToJson(const AiReport &r) {
     return j;
 }
 
+namespace {
+// Loads an existing document for editing and describes it. Done again for every attempt,
+// because a failed in-place rebuild leaves the command line tool's document half changed.
+bool LoadForEdit(const std::string &path, std::string *currentJson) {
+    SS.Init();
+    Platform::Path p = Platform::Path::From(path).Expand(/*fromCurrentDirectory=*/true);
+    if(!SS.LoadFromFile(p)) { fprintf(stderr, "Cannot load '%s'\n", path.c_str()); return false; }
+    SS.AfterNewFile();
+    std::string why;
+    if(!AiExportSketch(currentJson, &why)) {
+        fprintf(stderr, "%s\n", why.c_str());
+        SetReport(Status::HARD, why, nullptr);
+        return false;
+    }
+    return true;
+}
+} // namespace
+
 bool AiBuildFromJson(const std::string &json, std::string *report) {
     return BuildFromText(json, report) == Status::OK;
 }
 
-bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath) {
+bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath,
+                       const std::string &editFile) {
     std::string text, report;
     if(!ReadTextFile(jsonPath, &text)) {
         fprintf(stderr, "Cannot read '%s'\n", jsonPath.c_str());
         SetReport(Status::HARD, "cannot read " + jsonPath, nullptr);
         return false;
     }
-    SS.Init();
-    Status st = BuildFromText(ExtractJson(text), &report);
+    if(editFile.empty()) SS.Init();
+    else { std::string cur; if(!LoadForEdit(editFile, &cur)) return false; }
+    Status st = BuildFromText(ExtractJson(text), &report, !editFile.empty());
     fprintf(stderr, "%s\n", report.c_str());
     if(st == Status::HARD) return false;
     return Save(outPath);
 }
 
-bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &outPath) {
+bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &outPath,
+           const std::string &editFile) {
     AiPrompt pr;
     if(!opt.promptFile.empty()) {
         std::string perr;
@@ -881,10 +1200,13 @@ bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &o
             return false;
         }
     }
+    const bool editing = !editFile.empty();
+    std::string current;
+    if(editing) { if(!LoadForEdit(editFile, &current)) return false; }
+    else SS.Init();
     std::vector<ChatMsg> msgs;
-    for(const AiChatMessage &m : AiInitialMessages(prompt, "", &pr)) msgs.push_back({m.role, m.content});
+    for(const AiChatMessage &m : AiInitialMessages(prompt, current, &pr)) msgs.push_back({m.role, m.content});
     std::string softJson;
-    SS.Init();
 
     for(int attempt = 0; attempt <= opt.retries; attempt++) {
         std::string reply, err, report;
@@ -895,7 +1217,9 @@ bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &o
             return false;
         }
         std::string json = ExtractJson(reply);
-        Status st = BuildFromText(json, &report);
+        std::string unused;
+        if(editing && attempt > 0 && !LoadForEdit(editFile, &unused)) return false;
+        Status st = BuildFromText(json, &report, editing);
         fprintf(stderr, "[ai] %s\n", report.c_str());
 
         if(st == Status::OK || (st == Status::SOFT && attempt == opt.retries)) {
@@ -908,9 +1232,10 @@ bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &o
                                 "\nReturn the full corrected JSON object only."});
     }
     if(!softJson.empty()) {
-        std::string report;
+        std::string report, unused;
         fprintf(stderr, "[ai] giving up on a perfect result; saving the last usable attempt.\n");
-        BuildFromText(softJson, &report);
+        if(editing && !LoadForEdit(editFile, &unused)) return false;
+        BuildFromText(softJson, &report, editing);
         if(!opt.dumpJson.empty()) { std::ofstream(opt.dumpJson) << softJson << "\n"; }
         return Save(outPath);
     }
@@ -920,7 +1245,8 @@ bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &o
 
 bool AiCommand(const std::vector<std::string> &args) {
     AiOptions opt;
-    std::string prompt, out, fromJson, reportJson;
+    std::string prompt, out, fromJson, reportJson, editFile;
+    bool printSketch = false;
     auto need = [&](size_t &i) -> const std::string & {
         static const std::string empty;
         if(i + 1 >= args.size()) { fprintf(stderr, "Missing value for %s\n", args[i].c_str()); return empty; }
@@ -941,7 +1267,16 @@ bool AiCommand(const std::vector<std::string> &args) {
         else if(a == "--from-json") fromJson = need(i);
         else if(a == "--report-json") reportJson = need(i);
         else if(a == "--prompt-file") opt.promptFile = need(i);
+        else if(a == "--edit") editFile = need(i);
+        else if(a == "--print-sketch") printSketch = true;
         else { fprintf(stderr, "Unrecognized option '%s'.\n", a.c_str()); return false; }
+    }
+    if(printSketch) {
+        std::string cur;
+        if(editFile.empty()) { fprintf(stderr, "ai-sketch: --print-sketch needs --edit <file.slvs>.\n"); return false; }
+        if(!LoadForEdit(editFile, &cur)) return false;
+        printf("%s\n", cur.empty() ? "none" : cur.c_str());
+        return true;
     }
     if(out.empty()) { fprintf(stderr, "ai-sketch: --output <file.slvs> is required.\n"); return false; }
     auto finish = [&](bool ok) {
@@ -949,13 +1284,13 @@ bool AiCommand(const std::vector<std::string> &args) {
         if(!reportJson.empty()) std::ofstream(reportJson) << AiReportToJson(AiLastReport()) << "\n";
         return ok;
     };
-    if(!fromJson.empty()) return finish(AiRunFromJsonFile(fromJson, out));
+    if(!fromJson.empty()) return finish(AiRunFromJsonFile(fromJson, out, editFile));
     if(prompt.empty()) { fprintf(stderr, "ai-sketch: --prompt \"<description>\" is required.\n"); return false; }
     if(opt.api != "ollama" && opt.api != "openai") {
         fprintf(stderr, "ai-sketch: --api must be 'ollama' or 'openai'.\n"); return false;
     }
     if(opt.retries < 0 || opt.retries > 10) opt.retries = 3;
-    return finish(AiRun(prompt, opt, out));
+    return finish(AiRun(prompt, opt, out, editFile));
 }
 
 //-----------------------------------------------------------------------------
@@ -1044,9 +1379,10 @@ bool AiListModels(const AiOptions &opt, std::vector<std::string> *models, std::s
 }
 
 // Main thread only: replaces the current document by the model's answer.
-int AiBuildDocument(const std::string &reply, std::string *report, std::string *json) {
+int AiBuildDocument(const std::string &reply, std::string *report, std::string *json,
+                    bool editInPlace) {
     *json = ExtractJson(reply);
-    return (int)BuildFromText(*json, report);
+    return (int)BuildFromText(*json, report, editInPlace);
 }
 
 } // namespace SolveSpace

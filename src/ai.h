@@ -56,11 +56,13 @@ std::string AiReportToJson(const AiReport &r);
 bool AiBuildFromJson(const std::string &json, std::string *report);
 
 // Full pipeline: prompt -> LLM -> JSON -> model -> `outPath` (.slvs).
-bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &outPath);
+bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &outPath,
+           const std::string &editFile = "");
 
 // Same, but with JSON supplied by the caller (no network). Used for replaying
 // and for testing.
-bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath);
+bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath,
+                       const std::string &editFile = "");
 
 // --- Building blocks for the GUI window (see aigui.cpp) --------------------
 
@@ -81,7 +83,13 @@ bool AiListModels(const AiOptions &opt, std::vector<std::string> *models, std::s
 // Main thread only. Replaces the current document (like File -> New) by the
 // model built from `reply`. Returns 0 = ok, 1 = usable but incomplete (e.g.
 // under-constrained), 2 = failed. `report` explains problems for the model.
-int AiBuildDocument(const std::string &reply, std::string *report, std::string *json);
+int AiBuildDocument(const std::string &reply, std::string *report, std::string *json,
+                    bool editInPlace = false);
+
+// Describes the active sketch (and its extrusion) as the JSON the model understands.
+// Returns false with an explanation if the document holds something that cannot be
+// represented; *json is empty for a blank sketch.
+bool AiExportSketch(std::string *json, std::string *why);
 
 // Entry point for `solvespace-cli ai-sketch ...`
 bool AiCommand(const std::vector<std::string> &args);
