@@ -7,9 +7,55 @@
 [![solvespace](https://snapcraft.io/solvespace/trending.svg?name=0)](https://snapcraft.io/solvespace)
 
 This repository contains the source code of [SolveSpace][], a parametric
-2d/3d CAD tool.
+2d/3d CAD tool, plus experimental local-AI features (see
+[About this fork](#about-this-fork-ai-assisted-solvespace)).
 
 [solvespace]: https://solvespace.com
+
+## About this fork: AI-assisted SolveSpace
+
+> **This is an unofficial, AI-focused fork of SolveSpace.** It is not
+> affiliated with or endorsed by the SolveSpace maintainers. The upstream
+> project lives at [solvespace/solvespace](https://github.com/solvespace/solvespace).
+
+The goal of this fork is to let a **local, offline language model** help with
+CAD work, while keeping everything parametric and editable. The model never
+writes 3d geometry directly: it only describes a **2d sketch** (lines, circles,
+arcs, rectangles and constraints) and optionally an **extrusion**. SolveSpace's
+own constraint solver and extrude group then turn that into the 3d solid, so
+the result is a normal `.slvs` file you can keep editing by hand.
+
+What is in the `ai-assistant` branch:
+
+* **`solvespace-cli ai-sketch`**: build a sketch from a text prompt or from a
+  JSON description, and save it as `.slvs`.
+
+  ```
+  solvespace-cli ai-sketch --prompt "plate 80x50x5 mm, 4 holes dia 4, 6 mm from the edges" -o plate.slvs
+  solvespace-cli ai-sketch --from-json description.json -o plate.slvs   # no model needed
+  ```
+* **Edit -> AI Assistant...** in the GUI: configure a local OpenAI-compatible
+  (or Ollama) server, pick a model from the list the server reports, describe a
+  part and generate it. Network calls run in the background, so the UI stays
+  responsive.
+* **Solver feedback loop**: if the sketch is under-constrained, contradictory
+  or has an open contour, the solver's report is sent back to the model for
+  a configurable number of correction rounds.
+* **Local only**: plain `http://` to a server on your machine (Ollama,
+  llama.cpp, ...). Nothing is sent to a cloud service by this code.
+
+Current limits: one sketch with one extrusion per request (no revolve, lathe,
+boolean cuts or sketches on faces yet), and the HTTP client is not implemented on
+Windows (`--from-json` still works there). It is experimental; expect rough edges
+and always check the generated dimensions.
+
+The new files (`src/ai.h`, `src/ai.cpp`, `src/aigui.cpp`) are released under the
+[Unlicense](UNLICENSE-ai.txt); the rest of the program stays under SolveSpace's
+GPL-3.0-or-later license (see `COPYING.txt`).
+
+The sections below are upstream's documentation. The community links
+(website, forum, IRC) belong to the upstream project, not to this fork. Please
+report problems with the AI features in this fork's issue tracker, not upstream.
 
 ## Community
 
