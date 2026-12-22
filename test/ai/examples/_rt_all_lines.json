@@ -1,0 +1,178 @@
+{
+ "entities": [
+  {
+   "id": "L1",
+   "type": "line",
+   "p1": [
+    0,
+    0
+   ],
+   "p2": [
+    40,
+    0
+   ]
+  },
+  {
+   "id": "L2",
+   "type": "line",
+   "p1": [
+    40,
+    0
+   ],
+   "p2": [
+    40,
+    30
+   ]
+  },
+  {
+   "id": "L3",
+   "type": "line",
+   "p1": [
+    40,
+    30
+   ],
+   "p2": [
+    0,
+    30
+   ]
+  },
+  {
+   "id": "L4",
+   "type": "line",
+   "p1": [
+    0,
+    30
+   ],
+   "p2": [
+    0,
+    0
+   ]
+  },
+  {
+   "id": "L5",
+   "type": "line",
+   "p1": [
+    5,
+    5
+   ],
+   "p2": [
+    15,
+    5
+   ],
+   "construction": true
+  },
+  {
+   "id": "L6",
+   "type": "line",
+   "p1": [
+    20,
+    10
+   ],
+   "p2": [
+    30,
+    10
+   ],
+   "construction": true
+  }
+ ],
+ "constraints": [
+  {
+   "type": "coincident",
+   "a": "L1.p2",
+   "b": "L2.p1"
+  },
+  {
+   "type": "coincident",
+   "a": "L2.p2",
+   "b": "L3.p1"
+  },
+  {
+   "type": "coincident",
+   "a": "L3.p2",
+   "b": "L4.p1"
+  },
+  {
+   "type": "coincident",
+   "a": "L4.p2",
+   "b": "L1.p1"
+  },
+  {
+   "type": "horizontal",
+   "a": "L1"
+  },
+  {
+   "type": "vertical",
+   "a": "L2"
+  },
+  {
+   "type": "horizontal",
+   "a": "L3"
+  },
+  {
+   "type": "perpendicular",
+   "a": "L4",
+   "b": "L1"
+  },
+  {
+   "type": "coincident",
+   "a": "L1.p1",
+   "b": "ORIGIN"
+  },
+  {
+   "type": "distance",
+   "a": "L1",
+   "value": 40
+  },
+  {
+   "type": "distance",
+   "a": "L2",
+   "value": 30
+  },
+  {
+   "type": "horizontal",
+   "a": "L5"
+  },
+  {
+   "type": "distance",
+   "a": "L5",
+   "value": 10
+  },
+  {
+   "type": "distance_x",
+   "a": "ORIGIN",
+   "b": "L5.p1",
+   "value": 5
+  },
+  {
+   "type": "distance_y",
+   "a": "ORIGIN",
+   "b": "L5.p1",
+   "value": 5
+  },
+  {
+   "type": "parallel",
+   "a": "L6",
+   "b": "L5"
+  },
+  {
+   "type": "equal",
+   "a": "L6",
+   "b": "L5"
+  },
+  {
+   "type": "distance_x",
+   "a": "L5.p1",
+   "b": "L6.p1",
+   "value": 15
+  },
+  {
+   "type": "distance_y",
+   "a": "L5.p1",
+   "b": "L6.p1",
+   "value": 5
+  }
+ ],
+ "extrude": {
+  "depth": 4
+ }
+}

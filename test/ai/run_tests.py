@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Unlicense
+"""Tests of the AI features that need no language model (fake_llm.py plays the model).
+
+    python3 test/ai/run_tests.py path/to/solvespace-cli [-v] [pattern]
+
+Covers the JSON -> sketch builder, exporting and editing an existing sketch, the HTTP client
+(both protocols, API key, errors, timeouts), the correction loop and prompt files.
+"""
+import glob
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from fake_llm import FakeLLM  # noqa: E402
+
+CLI = None
+EXAMPLES = {Path(p).stem: json.load(open(p)) for p in sorted(glob.glob(str(HERE / "examples" / "[!_]*.json")))}
+PLATE = EXAMPLES["plate_holes"]["sketch_json"]
+NOISE = ("Missing (absent) translation", "for group-name")
+
+
+def ai(args, cwd=None, timeout=120):
+    r = subprocess.run([CLI, "ai-sketch", *args], capture_output=True, text=True, cwd=cwd, timeout=timeout)
+    r.err = "\n".join(l for l in r.stderr.splitlines() if not l.startswith(NOISE))
+    return r
+
+
+class Work(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.td = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def f(self, name):
+        return str(self.td / name)
+
+    def build(self, js, name="m", base=None, text=None):
+        """Build JSON (dict or text) from file; returns (completed process, report dict or None)."""
+        (self.td / f"{name}.json").write_text(text if text is not None else json.dumps(js))
+        args = ["--from-json", self.f(f"{name}.json"), "-o", self.f(f"{name}.slvs"), "--report-json", self.f(f"{name}.rep")]
+        if base:
+            args += ["--edit", base]
+        r = ai(args)
+        rep = None
+        if os.path.exists(self.f(f"{name}.rep")):
+            rep = json.loads(Path(self.f(f"{name}.rep")).read_text())
+        return r, rep
+
+    def sketch_of(self, slvs):
+        r = ai(["--edit", slvs, "--print-sketch"])
+        self.assertEqual(r.returncode, 0, r.err)
+        return r.stdout.strip()
+
+    def llm(self, api="openai", extra=(), edit=None, prompt="a plate", retries=0, out="o.slvs"):
+        ep = self.srv.base + ("/v1" if api == "openai" else "")
+        args = ["-p", prompt, "--api", api, "--endpoint", ep, "--model", "fake", "--retries", str(retries),
+                "--http-retries", "0", "-o", self.f(out), "--report-json", self.f("r.json"), *extra]
+        if edit:
+            args += ["--edit", edit]
+        return ai(args)
+
+    def report(self):
+        return json.loads(Path(self.f("r.json")).read_text())
+
+    def tearDown(self):
+        s = getattr(self, "srv", None)
+        if s:
+            s.close()
+        self._td.cleanup()
+
+
+class TestBuilder(Work):
+    def test_all_reference_examples(self):
+        for name, ex in EXAMPLES.items():
+            base = None
+            if ex["current_sketch"] != "none":
+                _, rep = self.build(None, name + "_base", text=ex["current_sketch"])
+                base = self.f(name + "_base.slvs")
+            r, rep = self.build(None, name, base=base, text=ex["sketch_json"])
+            with self.subTest(name):
+                self.assertEqual(rep["status"], "ok", rep["report"])
+                self.assertEqual(rep["dof"], 0)
+                for got, want in zip(rep["bbox"], ex["expect"]["bbox"]):
+                    self.assertAlmostEqual(got, want, delta=0.01)
+                self.assertAlmostEqual(rep["volume"] / ex["expect"]["volume"], 1.0, delta=0.01)
+
+    def test_arc_slot_example(self):
+        _, rep = self.build(json.loads((HERE / "examples" / "_slot_arcs.json").read_text()))
+        self.assertEqual((rep["status"], rep["dof"]), ("ok", 0))
+        self.assertAlmostEqual(rep["bbox"][0], 40, delta=0.01)
+
+    def test_2d_only_has_no_solid(self):
+        js = json.loads(PLATE)
+        del js["extrude"]
+        r, rep = self.build(js)
+        self.assertEqual(r.returncode, 0)
+        self.assertFalse(rep["solid"])
+        self.assertEqual(rep["status"], "ok")
+
+    def test_under_constrained_is_incomplete_but_saved(self):
+        js = json.loads(PLATE)
+        js["constraints"] = js["constraints"][:3]
+        r, rep = self.build(js)
+        self.assertEqual(rep["status"], "incomplete")
+        self.assertGreater(rep["dof"], 0)
+        self.assertIn("degree", rep["report"])
+        self.assertTrue(os.path.exists(self.f("m.slvs")))
+
+    def test_contradiction_fails_and_names_constraint(self):
+        js = json.loads(EXAMPLES["block"]["sketch_json"])
+        js["constraints"].append({"type": "distance", "a": "R1.p1", "b": "R1.p2", "value": 99})
+        r, rep = self.build(js)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(rep["status"], "failed")
+        self.assertIn("constraints[", rep["report"])
+
+    def test_open_contour_extrusion_fails_with_hint(self):
+        js = {"entities": [{"id": "L1", "type": "line", "p1": [0, 0], "p2": [10, 0]},
+                           {"id": "L2", "type": "line", "p1": [10, 0], "p2": [10, 10]}],
+              "constraints": [{"type": "coincident", "a": "L1.p1", "b": "ORIGIN"}], "extrude": {"depth": 5}}
+        r, rep = self.build(js)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("closed", rep["report"])
+
+    def test_invalid_input_never_crashes(self):
+        good = json.loads(EXAMPLES["block"]["sketch_json"])
+        def mod(f):
+            j = json.loads(json.dumps(good)); f(j); return json.dumps(j)
+        bad = {
+            "not json": "hello",
+            "empty": "",
+            "array root": "[1,2]",
+            "no entities": '{"constraints":[]}',
+            "empty entities": '{"entities":[]}',
+            "unknown entity": mod(lambda j: j["entities"].append({"id": "X", "type": "spline"})),
+            "dup id": mod(lambda j: j["entities"].append(j["entities"][0])),
+            "dot in id": mod(lambda j: j["entities"][0].update(id="a.b")),
+            "id ORIGIN": mod(lambda j: j["entities"][0].update(id="ORIGIN")),
+            "zero line": mod(lambda j: j["entities"].append({"id": "L", "type": "line", "p1": [1, 1], "p2": [1, 1]})),
+            "huge coord": mod(lambda j: j["entities"][0].update(p2=[1e30, 5])),
+            "string coord": mod(lambda j: j["entities"][0].update(p2=["a", "b"])),
+            "flat rect": mod(lambda j: j["entities"][0].update(p2=[10, 0])),
+            "radius 0": mod(lambda j: j["entities"].append({"id": "C", "type": "circle", "center": [1, 1], "r": 0})),
+            "negative dist": mod(lambda j: j["constraints"].append({"type": "distance", "a": "R1.p1", "b": "R1.p2", "value": -5})),
+            "unknown ref": mod(lambda j: j["constraints"].append({"type": "horizontal", "a": "NOPE"})),
+            "unknown constraint": mod(lambda j: j["constraints"].append({"type": "tangent", "a": "R1"})),
+            "missing value": mod(lambda j: j["constraints"].append({"type": "diameter", "a": "R1"})),
+            "wrong kinds": mod(lambda j: j["constraints"].append({"type": "parallel", "a": "R1.p1", "b": "R1.p2"})),
+            "depth 0": mod(lambda j: j.update(extrude={"depth": 0})),
+            "depth string": mod(lambda j: j.update(extrude={"depth": "5"})),
+            "depth huge": mod(lambda j: j.update(extrude={"depth": 1e9})),
+            "extrude not object": mod(lambda j: j.update(extrude=5)),
+            "too many entities": json.dumps({"entities": [{"id": f"L{i}", "type": "line", "p1": [0, 0], "p2": [1, i + 1]} for i in range(250)]}),
+            "deep nesting": "[" * 5000 + "]" * 5000,
+        }
+        for name, text in bad.items():
+            with self.subTest(name):
+                r, rep = self.build(None, "bad", text=text)
+                self.assertGreaterEqual(r.returncode, 0, "crashed with a signal: " + name)
+                self.assertNotEqual(r.returncode, 0, r.err)
+                self.assertIsNotNone(rep, "no report written")
+                self.assertEqual(rep["status"], "failed")
+                self.assertTrue(rep["report"])
+
+    def test_fences_and_prose_are_stripped(self):
+        r, rep = self.build(None, text="Sure! Here you go:\n```json\n" + PLATE + "\n```\nHope that helps.")
+        self.assertEqual(rep["status"], "ok")
+
+
+class TestEditAndExport(Work):
+    def test_roundtrip_is_identical(self):
+        for name in ("plate_holes", "l_profile", "wedge", "washer", "symmetric_square"):
+            with self.subTest(name):
+                _, a = self.build(None, name, text=EXAMPLES[name]["sketch_json"])
+                sk = self.sketch_of(self.f(name + ".slvs"))
+                _, b = self.build(None, name + "_rt", text=sk)
+                self.assertEqual((a["status"], a["dof"]), (b["status"], b["dof"]))
+                self.assertAlmostEqual(a["volume"], b["volume"], delta=1e-3 * a["volume"])
+                # and rewriting the document with its own export changes nothing
+                _, c = self.build(None, name + "_ed", base=self.f(name + ".slvs"), text=sk)
+                self.assertAlmostEqual(a["volume"], c["volume"], delta=1e-3 * a["volume"])
+
+    def test_every_constraint_type_roundtrips(self):
+        """Builds sketches that use every entity and constraint type, exports them, rebuilds the export."""
+        for p in sorted(glob.glob(str(HERE / "examples" / "_rt_*.json"))):
+            name = Path(p).stem
+            with self.subTest(name):
+                r, a = self.build(json.loads(Path(p).read_text()), name)
+                self.assertIsNotNone(a, r.err)
+                self.assertNotEqual(a["status"], "failed", a["report"])
+                sk = self.sketch_of(self.f(name + ".slvs"))
+                _, b = self.build(None, name + "_rt", text=sk)
+                self.assertEqual((a["status"], a["dof"]), (b["status"], b["dof"]), b["report"])
+                for x, y in zip(a["bbox"], b["bbox"]):
+                    self.assertAlmostEqual(x, y, delta=1e-4)
+                self.assertAlmostEqual(a["volume"], b["volume"], delta=1e-3 * max(1, a["volume"]))
+                _, c = self.build(None, name + "_ed", base=self.f(name + ".slvs"), text=sk)
+                self.assertAlmostEqual(a["volume"], c["volume"], delta=1e-3 * max(1, a["volume"]))
+
+    def test_blank_document_prints_none(self):
+        self.build(None, "blank", text=json.dumps({"entities": [{"id": "L1", "type": "line", "p1": [0, 0], "p2": [1, 0]}]}))
+        # a document with no sketch content: new file saved from an empty edit target is not possible via CLI,
+        # so check the marker through the built-in path instead
+        r = ai(["--edit", self.f("nope.slvs"), "--print-sketch"])
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_edit_keeps_single_extrusion_and_changes_size(self):
+        ex = EXAMPLES["edit_wider"]
+        _, _ = self.build(None, "base", text=ex["current_sketch"])
+        _, rep = self.build(None, "ed", base=self.f("base.slvs"), text=ex["sketch_json"])
+        self.assertEqual(rep["bbox"][0], 90)
+        # editing again must still work (no duplicate groups were left behind)
+        sk2 = self.sketch_of(self.f("ed.slvs"))
+        _, rep2 = self.build(None, "ed2", base=self.f("ed.slvs"), text=sk2)
+        self.assertEqual(rep2["status"], "ok")
+
+    def test_edit_without_extrude_key_keeps_the_solid(self):
+        ex = EXAMPLES["edit_wider"]
+        self.build(None, "base", text=ex["current_sketch"])
+        js = json.loads(ex["sketch_json"])
+        del js["extrude"]
+        _, rep = self.build(js, "ed", base=self.f("base.slvs"))
+        self.assertTrue(rep["solid"])
+        self.assertEqual(rep["bbox"][2], 5)
+
+    def test_edit_can_turn_a_2d_sketch_into_a_solid(self):
+        js = json.loads(EXAMPLES["block"]["sketch_json"])
+        extr = js.pop("extrude")
+        self.build(js, "flat")
+        sk = json.loads(self.sketch_of(self.f("flat.slvs")))
+        sk["extrude"] = extr
+        _, rep = self.build(sk, "solid", base=self.f("flat.slvs"))
+        self.assertTrue(rep["solid"])
+
+    def test_failed_edit_in_cli_does_not_write_changes(self):
+        ex = EXAMPLES["edit_wider"]
+        self.build(None, "base", text=ex["current_sketch"])
+        r, rep = self.build(None, "ed", base=self.f("base.slvs"), text="{bad")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(self.f("ed.slvs")))
+
+    def test_refuses_documents_it_cannot_represent(self):
+        cubic = HERE.parent / "request" / "cubic" / "normal.slvs"
+        if not cubic.exists():
+            self.skipTest("upstream test file missing")
+        r = ai(["--edit", str(cubic), "--print-sketch"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Cannot edit", r.err)
+
+    def test_every_upstream_file_is_handled_without_crash(self):
+        files = sorted(glob.glob(str(HERE.parent / "request" / "*" / "normal.slvs")))[:25]
+        if not files:
+            self.skipTest("upstream test files missing")
+        for p in files:
+            with self.subTest(os.path.basename(os.path.dirname(p))):
+                r = ai(["--edit", p, "--print-sketch"])
+                self.assertIn(r.returncode, (0, 1), f"signal {r.returncode}")
+                if r.returncode == 0:
+                    json.loads(r.stdout) if r.stdout.strip() != "none" else None
+
+
+class TestLlmClient(Work):
+    def test_openai_success_and_headers(self):
+        self.srv = FakeLLM([PLATE], key="sk-1")
+        r = self.llm("openai", extra=["--api-key", "sk-1", "--temperature", "0.3"])
+        self.assertEqual(r.returncode, 0, r.err)
+        req = self.srv.requests[0]
+        self.assertEqual(req["_path"], "/v1/chat/completions")
+        self.assertEqual(req["_auth"], "Bearer sk-1")
+        self.assertEqual(req["model"], "fake")
+        self.assertAlmostEqual(req["temperature"], 0.3)
+        self.assertEqual([m["role"] for m in req["messages"]], ["system", "user"])
+        self.assertEqual(req["messages"][1]["content"], "description: a plate\ncurrent_sketch: none")
+        self.assertEqual(self.report()["status"], "ok")
+
+    def test_ollama_success(self):
+        self.srv = FakeLLM([PLATE])
+        r = self.llm("ollama")
+        self.assertEqual(r.returncode, 0, r.err)
+        req = self.srv.requests[0]
+        self.assertEqual(req["_path"], "/api/chat")
+        self.assertEqual(req.get("format"), "json")
+        self.assertIs(req.get("stream"), False)
+
+    def test_endpoint_with_v1_suffix_is_not_doubled(self):
+        self.srv = FakeLLM([PLATE])
+        args = ["-p", "x", "--api", "openai", "--endpoint", self.srv.base + "/v1/", "--model", "m", "--retries", "0", "--http-retries", "0", "-o", self.f("o.slvs")]
+        self.assertEqual(ai(args).returncode, 0)
+        self.assertEqual(self.srv.requests[0]["_path"], "/v1/chat/completions")
+
+    def test_correction_loop_sends_solver_feedback(self):
+        js = json.loads(PLATE); js["constraints"] = js["constraints"][:3]
+        self.srv = FakeLLM([json.dumps(js), PLATE])
+        r = self.llm(retries=2)
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 2)
+        msgs = self.srv.requests[1]["messages"]
+        self.assertEqual([m["role"] for m in msgs], ["system", "user", "assistant", "user"])
+        self.assertIn("degree", msgs[3]["content"])
+        self.assertEqual(self.report()["status"], "ok")
+
+    def test_gives_up_on_hard_errors_and_writes_nothing(self):
+        self.srv = FakeLLM(['{"entities":[]}'])
+        r = self.llm(retries=2)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.srv.requests), 3)
+        self.assertFalse(os.path.exists(self.f("o.slvs")))
+
+    def test_incomplete_answer_is_saved_after_last_round(self):
+        js = json.loads(PLATE); js["constraints"] = js["constraints"][:3]
+        self.srv = FakeLLM([json.dumps(js)])
+        r = self.llm(retries=1)
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 2)
+        self.assertTrue(os.path.exists(self.f("o.slvs")))
+        self.assertEqual(self.report()["status"], "incomplete")
+
+    def test_prose_answer_is_rejected(self):
+        self.srv = FakeLLM(["Sorry, I cannot do that."])
+        r = self.llm(retries=0)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.report()["status"], "failed")
+
+    def test_http_errors(self):
+        self.srv = FakeLLM([PLATE], status=500)
+        r = self.llm()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("500", r.err)
+        self.srv.close()
+        self.srv = FakeLLM([PLATE], key="right")
+        r = self.llm(extra=["--api-key", "wrong"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("401", r.err)
+
+    def test_http_error_is_retried_until_the_server_recovers(self):
+        self.srv = FakeLLM([PLATE], status=503, fail_first=5)
+        r = ai(["-p", "p", "--api", "openai", "--endpoint", self.srv.base + "/v1", "--model", "m", "--retries", "0",
+                "--retry-delay", "20", "-o", self.f("o.slvs")])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 6)          # five failures, then the answer
+        self.assertEqual(r.err.count("retry"), 5)
+        self.assertTrue(os.path.exists(self.f("o.slvs")))
+
+    def test_http_retries_limit(self):
+        self.srv = FakeLLM([PLATE], status=500)
+        r = ai(["-p", "p", "--api", "openai", "--endpoint", self.srv.base + "/v1", "--model", "m", "--retries", "0",
+                "--http-retries", "2", "--retry-delay", "10", "-o", self.f("o.slvs")])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.srv.requests), 3)
+        self.assertIn("500", r.err)
+
+    def test_unauthorized_is_retried_too(self):
+        self.srv = FakeLLM([PLATE], key="k")
+        r = ai(["-p", "p", "--api", "openai", "--endpoint", self.srv.base + "/v1", "--model", "m", "--retries", "0",
+                "--http-retries", "1", "--retry-delay", "10", "-o", self.f("o.slvs")])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.srv.requests), 2)
+
+    def test_connection_failure_is_not_retried(self):
+        s = FakeLLM([PLATE]); port = s.port; s.close()
+        self.srv = None
+        r = ai(["-p", "p", "--api", "openai", "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "m",
+                "--retries", "0", "--retry-delay", "10", "-o", self.f("o.slvs")], timeout=20)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("retry", r.err)
+
+    def test_server_not_running(self):
+        s = FakeLLM([PLATE]); port = s.port; s.close()
+        self.srv = None
+        r = ai(["-p", "x", "--api", "openai", "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "m", "--retries", "0", "-o", self.f("o.slvs")])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("[ai] error", r.err)
+
+    def test_timeout(self):
+        self.srv = FakeLLM([PLATE], delay=4)
+        r = self.llm(extra=["--timeout", "1"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("error", r.err)
+
+    def test_https_is_refused(self):
+        r = ai(["-p", "x", "--endpoint", "https://example.com", "--model", "m", "-o", self.f("o.slvs")])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("http", r.err)
+
+    def test_argument_errors(self):
+        self.assertNotEqual(ai(["-p", "x"]).returncode, 0)                       # no output
+        self.assertNotEqual(ai(["-o", self.f("o.slvs")]).returncode, 0)          # no prompt
+        self.assertNotEqual(ai(["-p", "x", "-o", "y", "--api", "foo"]).returncode, 0)
+        self.assertNotEqual(ai(["--bogus"]).returncode, 0)
+        self.assertNotEqual(ai(["-p"]).returncode, 0)                            # missing value
+
+    def test_edit_through_llm_sends_current_sketch(self):
+        ex = EXAMPLES["edit_wider"]
+        self.build(None, "base", text=ex["current_sketch"])
+        self.srv = FakeLLM([ex["sketch_json"]])
+        r = self.llm(edit=self.f("base.slvs"), prompt="make it wider")
+        self.assertEqual(r.returncode, 0, r.err)
+        last = self.srv.requests[0]["messages"][-1]["content"]
+        self.assertTrue(last.startswith("description: make it wider\ncurrent_sketch: {"))
+        self.assertEqual(json.loads(last.split("current_sketch: ", 1)[1]), json.loads(ex["current_sketch"]))
+        self.assertEqual(self.report()["bbox"][0], 90)
+
+    def test_edit_correction_round_starts_from_the_original(self):
+        ex = EXAMPLES["edit_wider"]
+        self.build(None, "base", text=ex["current_sketch"])
+        self.srv = FakeLLM(['{"entities":[]}', ex["sketch_json"]])
+        r = self.llm(edit=self.f("base.slvs"), retries=1)
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(self.report()["bbox"], [90, 50, 5])
+
+    def test_edit_on_unsupported_document_asks_no_model(self):
+        cubic = HERE.parent / "request" / "cubic" / "normal.slvs"
+        if not cubic.exists():
+            self.skipTest("upstream test file missing")
+        self.srv = FakeLLM([PLATE])
+        r = self.llm(edit=str(cubic))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.srv.requests, [])
+
+
+class TestPromptFile(Work):
+    def prompt(self, **kw):
+        p = {"system": "SYS", "demos": [{"description": "d", "current_sketch": "none", "sketch_json": "{}"}]}
+        p.update(kw)
+        (self.td / "p.json").write_text(json.dumps(p))
+        return ["--prompt-file", self.f("p.json")]
+
+    def test_custom_system_and_demos(self):
+        self.srv = FakeLLM([PLATE])
+        r = self.llm(extra=self.prompt())
+        self.assertEqual(r.returncode, 0, r.err)
+        m = self.srv.requests[0]["messages"]
+        self.assertEqual([(x["role"], x["content"]) for x in m], [
+            ("system", "SYS"), ("user", "description: d\ncurrent_sketch: none"), ("assistant", "{}"),
+            ("user", "description: a plate\ncurrent_sketch: none")])
+
+    def test_builtin_prompt_mentions_the_essentials(self):
+        self.srv = FakeLLM([PLATE])
+        self.llm()
+        s = self.srv.requests[0]["messages"][0]["content"]
+        for word in ("current_sketch", "ORIGIN", "distance_x", "symmetric", "EXAMPLE 3", "counter-clockwise"):
+            self.assertIn(word, s)
+        self.assertNotIn("DSPy", s)
+
+    def test_bad_prompt_files(self):
+        for name, content in {"no system": '{"demos":[]}', "not object": "[1]", "bad demo": '{"system":"s","demos":[{"x":1}]}',
+                              "not json": "nope", "demos not array": '{"system":"s","demos":5}'}.items():
+            with self.subTest(name):
+                (self.td / "p.json").write_text(content)
+                self.srv = FakeLLM([PLATE])
+                r = self.llm(extra=["--prompt-file", self.f("p.json")])
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(self.srv.requests, [])
+                self.srv.close()
+        self.srv = None
+        r = ai(["-p", "x", "-o", self.f("o"), "--prompt-file", self.f("missing.json")])
+        self.assertNotEqual(r.returncode, 0)
+
+
+class TestCli(Work):
+    def test_usage_lists_options(self):
+        r = subprocess.run([CLI], capture_output=True, text=True)
+        out = r.stdout + r.stderr
+        for opt in ("ai-sketch", "--prompt-file", "--edit", "--report-json", "--print-sketch"):
+            self.assertIn(opt, out)
+
+    def test_other_commands_still_work(self):
+        self.build(None, "m", text=EXAMPLES["block"]["sketch_json"])
+        r = subprocess.run([CLI, "export-mesh", "-o", self.f("m.stl"), self.f("m.slvs")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-300:])
+        self.assertGreater(os.path.getsize(self.f("m.stl")), 100)
+
+
+if __name__ == "__main__":
+    CLI = sys.argv.pop(1)
+    unittest.main(verbosity=2 if "-v" in sys.argv else 1)

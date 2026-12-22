@@ -1,0 +1,14 @@
+{
+ "name": "edit_add_hole",
+ "description": "Add a second hole of 6 mm diameter, 50 mm from the left edge on the centre line.",
+ "current_sketch": "{\"entities\":[{\"id\":\"L1\",\"type\":\"line\",\"p1\":[0,0],\"p2\":[60,0]},{\"id\":\"L2\",\"type\":\"line\",\"p1\":[60,0],\"p2\":[60,40]},{\"id\":\"L3\",\"type\":\"line\",\"p1\":[60,40],\"p2\":[0,40]},{\"id\":\"L4\",\"type\":\"line\",\"p1\":[0,40],\"p2\":[0,0]},{\"id\":\"C1\",\"type\":\"circle\",\"center\":[30,20],\"r\":5}],\"constraints\":[{\"type\":\"coincident\",\"a\":\"L1.p2\",\"b\":\"L2.p1\"},{\"type\":\"horizontal\",\"a\":\"L1\"},{\"type\":\"coincident\",\"a\":\"L2.p2\",\"b\":\"L3.p1\"},{\"type\":\"vertical\",\"a\":\"L2\"},{\"type\":\"coincident\",\"a\":\"L3.p2\",\"b\":\"L4.p1\"},{\"type\":\"horizontal\",\"a\":\"L3\"},{\"type\":\"coincident\",\"a\":\"L4.p2\",\"b\":\"L1.p1\"},{\"type\":\"vertical\",\"a\":\"L4\"},{\"type\":\"coincident\",\"a\":\"L1.p1\",\"b\":\"ORIGIN\"},{\"type\":\"distance\",\"a\":\"L1.p1\",\"b\":\"L2.p1\",\"value\":60},{\"type\":\"distance\",\"a\":\"L2.p1\",\"b\":\"L3.p1\",\"value\":40},{\"type\":\"distance_x\",\"a\":\"L1.p1\",\"b\":\"C1.c\",\"value\":30},{\"type\":\"distance_y\",\"a\":\"L1.p1\",\"b\":\"C1.c\",\"value\":20},{\"type\":\"diameter\",\"a\":\"C1\",\"value\":10}],\"extrude\":{\"depth\":4}}",
+ "sketch_json": "{\"entities\":[{\"id\":\"L1\",\"type\":\"line\",\"p1\":[0,0],\"p2\":[60,0]},{\"id\":\"L2\",\"type\":\"line\",\"p1\":[60,0],\"p2\":[60,40]},{\"id\":\"L3\",\"type\":\"line\",\"p1\":[60,40],\"p2\":[0,40]},{\"id\":\"L4\",\"type\":\"line\",\"p1\":[0,40],\"p2\":[0,0]},{\"id\":\"C1\",\"type\":\"circle\",\"center\":[30,20],\"r\":5},{\"id\":\"C2\",\"type\":\"circle\",\"center\":[50,20],\"r\":3}],\"constraints\":[{\"type\":\"coincident\",\"a\":\"L1.p2\",\"b\":\"L2.p1\"},{\"type\":\"horizontal\",\"a\":\"L1\"},{\"type\":\"coincident\",\"a\":\"L2.p2\",\"b\":\"L3.p1\"},{\"type\":\"vertical\",\"a\":\"L2\"},{\"type\":\"coincident\",\"a\":\"L3.p2\",\"b\":\"L4.p1\"},{\"type\":\"horizontal\",\"a\":\"L3\"},{\"type\":\"coincident\",\"a\":\"L4.p2\",\"b\":\"L1.p1\"},{\"type\":\"vertical\",\"a\":\"L4\"},{\"type\":\"coincident\",\"a\":\"L1.p1\",\"b\":\"ORIGIN\"},{\"type\":\"distance\",\"a\":\"L1.p1\",\"b\":\"L2.p1\",\"value\":60},{\"type\":\"distance\",\"a\":\"L2.p1\",\"b\":\"L3.p1\",\"value\":40},{\"type\":\"distance_x\",\"a\":\"L1.p1\",\"b\":\"C1.c\",\"value\":30},{\"type\":\"distance_y\",\"a\":\"L1.p1\",\"b\":\"C1.c\",\"value\":20},{\"type\":\"diameter\",\"a\":\"C1\",\"value\":10},{\"type\":\"distance_x\",\"a\":\"L1.p1\",\"b\":\"C2.c\",\"value\":50},{\"type\":\"distance_y\",\"a\":\"L1.p1\",\"b\":\"C2.c\",\"value\":20},{\"type\":\"diameter\",\"a\":\"C2\",\"value\":6}],\"extrude\":{\"depth\":4}}",
+ "expect": {
+  "bbox": [
+   60,
+   40,
+   4
+  ],
+  "volume": 9172.743
+ }
+}

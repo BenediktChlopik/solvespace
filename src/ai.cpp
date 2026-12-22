@@ -12,13 +12,17 @@
 #include "solvespace.h"
 #include "ai.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <sstream>
+#include <thread>
 
 #ifndef _WIN32
 #   include <netdb.h>
@@ -291,8 +295,8 @@ bool HttpRequest(const char *, const std::string &, const std::string &, std::st
 
 struct ChatMsg { std::string role, content; };
 
-bool LlmChat(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::string *content,
-             std::string *err) {
+bool LlmChatOnce(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::string *content,
+                 std::string *err) {
     std::ostringstream b;
     b << "{\"model\":" << JsonEscape(opt.model) << ",\"stream\":false,\"messages\":[";
     for(size_t i = 0; i < msgs.size(); i++) {
@@ -321,6 +325,28 @@ bool LlmChat(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::string
     if(!c || c->t != Json::STR) { *err = "LLM response has no message content"; return false; }
     *content = c->s;
     return true;
+}
+
+// An HTTP error code from the provider (overloaded, still loading a model, restarting, ...) is
+// retried with growing pauses (1 s, 2 s, 4 s ... at most 30 s), without a limit unless
+// opt.httpRetries says otherwise. Other errors (no connection, timeout, bad answer) are final.
+bool LlmChat(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::string *content,
+             std::string *err, const std::atomic<bool> *cancel = nullptr,
+             const std::function<void(const std::string &)> &onRetry = nullptr) {
+    int delayMs = std::max(1, opt.retryDelayMs);
+    for(int attempt = 0;; attempt++) {
+        if(LlmChatOnce(opt, msgs, content, err)) return true;
+        bool httpError = err->rfind("LLM server returned HTTP", 0) == 0;
+        if(!httpError || (opt.httpRetries >= 0 && attempt >= opt.httpRetries)) return false;
+        std::string why = err->substr(0, 80);
+        if(onRetry) onRetry("retry " + std::to_string(attempt + 1) + " in " +
+                            std::to_string((delayMs + 999) / 1000) + " s after: " + why);
+        for(int waited = 0; waited < delayMs; waited += 50) {
+            if(cancel && *cancel) { *err = "cancelled"; return false; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        delayMs = std::min(delayMs * 2, std::max(30000, opt.retryDelayMs));
+    }
 }
 
 // Built-in system prompt. Every JSON example in it is checked in test/ai (see ai-sketch --from-json).
@@ -725,7 +751,17 @@ void Builder::AddConstraint(const Json &c, int idx) {
         else if(!a.point && a.kind == 'L' && !jb) Add(idx, CT::PT_PT_DISTANCE, v,
                                                SK.GetEntity(a.h)->point[0],
                                                SK.GetEntity(a.h)->point[1], N, N);
-        else if(a.point && !b.point && b.kind == 'L') Add(idx, CT::PT_LINE_DISTANCE, v, a.h, N, b.h, N);
+        else if(a.point && !b.point && b.kind == 'L') {
+            // SolveSpace's point-line distance is signed (which side of the line). The model
+            // gives a plain distance, so take the side the point starts on.
+            Entity *ln = SK.GetEntity(b.h);
+            Vector la = SK.GetEntity(ln->point[0])->PointGetNum(),
+                   lb = SK.GetEntity(ln->point[1])->PointGetNum(),
+                   p  = SK.GetEntity(a.h)->PointGetNum();
+            // same expression as PointLineDistance() in constrainteq.cpp (without the division)
+            double signedDist = (la.y - lb.y) * (la.x - p.x) - (la.x - lb.x) * (la.y - p.y);
+            Add(idx, CT::PT_LINE_DISTANCE, signedDist < 0 ? -v : v, a.h, N, b.h, N);
+        }
         else bad("needs two different points, or a line (its length), or a point and a line");
     } else if(signedV) {
         if(a.point && b.point && a.h != b.h)
@@ -1074,7 +1110,9 @@ bool Exporter::ExportConstraint(const Constraint &c, std::string *out) {
             if(c.valA > 0 && Point(c.ptA, &a) && Point(c.ptB, &b)) return fin("distance", a, b, true, c.valA);
             break;
         case CT::PT_LINE_DISTANCE:
-            if(c.valA > 0 && Point(c.ptA, &a) && Whole(c.entityA, &b)) return fin("distance", a, b, true, c.valA);
+            // signed in SolveSpace; the side is taken from the solved geometry on re-import
+            if(std::fabs(c.valA) > 0 && Point(c.ptA, &a) && Whole(c.entityA, &b))
+                return fin("distance", a, b, true, std::fabs(c.valA));
             break;
         case CT::PROJ_PT_DISTANCE: {
             auto h = helperAxis.find(c.entityA.request().v);
@@ -1292,7 +1330,8 @@ bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &o
         std::string reply, err, report;
         fprintf(stderr, "[ai] asking %s (%s), attempt %d/%d ...\n", opt.model.c_str(),
                 opt.endpoint.c_str(), attempt + 1, opt.retries + 1);
-        if(!LlmChat(opt, msgs, &reply, &err)) {
+        auto note = [](const std::string &m) { fprintf(stderr, "[ai] %s\n", m.c_str()); };
+        if(!LlmChat(opt, msgs, &reply, &err, nullptr, note)) {
             fprintf(stderr, "[ai] error: %s\n", err.c_str());
             return false;
         }
@@ -1347,6 +1386,8 @@ bool AiCommand(const std::vector<std::string> &args) {
         else if(a == "--from-json") fromJson = need(i);
         else if(a == "--report-json") reportJson = need(i);
         else if(a == "--prompt-file") opt.promptFile = need(i);
+        else if(a == "--http-retries") opt.httpRetries = atoi(need(i).c_str());
+        else if(a == "--retry-delay") opt.retryDelayMs = std::max(1, atoi(need(i).c_str()));
         else if(a == "--edit") editFile = need(i);
         else if(a == "--print-sketch") printSketch = true;
         else { fprintf(stderr, "Unrecognized option '%s'.\n", a.c_str()); return false; }
@@ -1434,10 +1475,11 @@ void AiAddCorrection(std::vector<AiChatMessage> *msgs, const std::string &reply,
 }
 
 bool AiChat(const AiOptions &opt, const std::vector<AiChatMessage> &msgs, std::string *reply,
-            std::string *err) {
+            std::string *err, const std::atomic<bool> *cancel,
+            const std::function<void(const std::string &)> &onRetry) {
     std::vector<ChatMsg> m;
     for(const AiChatMessage &x : msgs) m.push_back({x.role, x.content});
-    return LlmChat(opt, m, reply, err);
+    return LlmChat(opt, m, reply, err, cancel, onRetry);
 }
 
 bool AiListModels(const AiOptions &opt, std::vector<std::string> *models, std::string *err) {

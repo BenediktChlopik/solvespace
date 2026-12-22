@@ -12,6 +12,8 @@
 #ifndef SOLVESPACE_AI_H
 #define SOLVESPACE_AI_H
 
+#include <atomic>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -27,6 +29,8 @@ struct AiOptions {
     int         timeoutSec  = 300;
     std::string dumpJson;          // if set, write the accepted JSON here
     std::string promptFile;        // optional prompt override (see AiLoadPrompt)
+    int         httpRetries  = -1; // retries after an HTTP error code from the server; -1 = forever
+    int         retryDelayMs = 1000; // first pause; doubles up to 30 s
 };
 
 // A replacement system prompt plus worked examples (--prompt-file), as JSON:
@@ -76,8 +80,11 @@ void AiAddCorrection(std::vector<AiChatMessage> *msgs, const std::string &reply,
                      const std::string &report);
 
 // Network only: touch no SolveSpace state, so they may run on a worker thread.
+// HTTP error codes from the server are retried (see AiOptions::httpRetries); set *cancel to stop
+// waiting, and onRetry (called on the worker thread) tells what is going on.
 bool AiChat(const AiOptions &opt, const std::vector<AiChatMessage> &msgs, std::string *reply,
-            std::string *err);
+            std::string *err, const std::atomic<bool> *cancel = nullptr,
+            const std::function<void(const std::string &)> &onRetry = nullptr);
 bool AiListModels(const AiOptions &opt, std::vector<std::string> *models, std::string *err);
 
 // Main thread only. Replaces the current document (like File -> New) by the

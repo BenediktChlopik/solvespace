@@ -44,6 +44,10 @@ What is in the `ai-assistant` branch:
   Edit -> Undo). Documents with anything the JSON cannot express (splines, other
   groups, ...) are refused rather than damaged. From the command line:
   `solvespace-cli ai-sketch --edit part.slvs -p "make it 10 mm wider" -o part2.slvs`.
+* **Patient with the server**: if the server answers with an HTTP error code
+  (overloaded, still loading the model, ...), the request is repeated with
+  growing pauses (1 s up to 30 s) until it works; `--http-retries <n>` limits
+  that, and the window's `[cancel]` stops it.
 * **Custom prompt**: the built-in system prompt works for new parts and for
   changes; `--prompt-file` / the window's prompt-file setting replace it with
   your own `{"system": "...", "demos": [...]}` JSON file.
@@ -412,3 +416,15 @@ and debug SolveSpace.
 ## License
 
 SolveSpace is distributed under the terms of the [GPL v3](COPYING.txt) or later.
+
+### Testing the AI features without a model
+
+`test/ai/fake_llm.py` is a scriptable stand-in for the language model (OpenAI and
+Ollama protocols, scripted answers, delays, error codes, API key check), useful
+for trying out the window as well as for tests:
+
+```
+python3 test/ai/fake_llm.py --port 11500 --reply bad.json --reply good.json
+python3 test/ai/run_tests.py build/bin/solvespace-cli          # 41 tests, no model needed
+python3 test/ai/check_prompt_examples.py build/bin/solvespace-cli
+```

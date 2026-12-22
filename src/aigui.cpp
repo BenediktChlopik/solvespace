@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 namespace SolveSpace {
@@ -26,6 +27,9 @@ namespace {
 struct Job {
     enum Kind { MODELS, CHAT } kind = CHAT;
     std::atomic<bool> done{false};
+    std::atomic<bool> cancel{false};
+    std::mutex noteMutex;
+    std::string note;                  // retry progress, written by the worker
     AiOptions opt;
     std::vector<AiChatMessage> msgs;
     bool ok = false;
@@ -99,7 +103,11 @@ void StartJob(std::shared_ptr<Job> job) {
     G.job = job;
     std::thread([job]() {
         if(job->kind == Job::MODELS) job->ok = AiListModels(job->opt, &job->models, &job->err);
-        else                         job->ok = AiChat(job->opt, job->msgs, &job->reply, &job->err);
+        else job->ok = AiChat(job->opt, job->msgs, &job->reply, &job->err, &job->cancel,
+                              [job](const std::string &m) {
+                                  std::lock_guard<std::mutex> l(job->noteMutex);
+                                  job->note = m;
+                              });
         job->done = true;
     }).detach();
     if(!G.timer) {
@@ -124,7 +132,13 @@ void StartChat() {
 // Runs on the UI thread from the timer.
 void AiGuiPoll() {
     if(!G.job) return;
-    if(!G.job->done) { G.timer->RunAfter(150); return; }
+    if(!G.job->done) {
+        std::string note;
+        { std::lock_guard<std::mutex> l(G.job->noteMutex); note = G.job->note; G.job->note.clear(); }
+        if(!note.empty()) { G.status = "server error, " + note; Refresh(); }
+        G.timer->RunAfter(150);
+        return;
+    }
     std::shared_ptr<Job> job = G.job;
     G.job = nullptr;
 
@@ -253,6 +267,7 @@ void ScreenGenerate(int, uint32_t) {
 }
 
 void ScreenCancel(int, uint32_t) {
+    if(G.job) G.job->cancel = true;   // stops waiting between retries
     G.job = nullptr;   // the worker finishes in the background; its result is dropped
     G.status = "cancelled";
 }

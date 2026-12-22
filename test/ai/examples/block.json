@@ -1,0 +1,14 @@
+{
+ "name": "block",
+ "description": "A solid block 40 mm long, 20 mm wide and 10 mm high.",
+ "current_sketch": "none",
+ "sketch_json": "{\"entities\":[{\"id\":\"R1\",\"type\":\"rectangle\",\"p1\":[0,0],\"p2\":[40,20]}],\"constraints\":[{\"type\":\"coincident\",\"a\":\"R1.p1\",\"b\":\"ORIGIN\"},{\"type\":\"distance\",\"a\":\"R1.p1\",\"b\":\"R1.p2\",\"value\":40},{\"type\":\"distance\",\"a\":\"R1.p2\",\"b\":\"R1.p3\",\"value\":20}],\"extrude\":{\"depth\":10}}",
+ "expect": {
+  "bbox": [
+   40,
+   20,
+   10
+  ],
+  "volume": 8000
+ }
+}

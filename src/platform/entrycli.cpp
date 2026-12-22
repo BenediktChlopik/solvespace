@@ -62,7 +62,7 @@ Commands:
               [--model <name>] [--endpoint <url>] [--api-key <key>]
               [--api ollama|openai]
               [--temperature <t>] [--retries <n>] [--timeout <sec>]
-              [--dump-json <file>] [--report-json <file>] [--prompt-file <file>] [--edit <file.slvs>] [--print-sketch]
+              [--dump-json <file>] [--report-json <file>] [--prompt-file <file>] [--edit <file.slvs>] [--print-sketch] [--http-retries <n>] [--retry-delay <ms>]
     ai-sketch --from-json <file.json> --output <file.slvs>
         Experimental. Asks a locally running LLM (Ollama at
         http://127.0.0.1:11434 by default, or any OpenAI-compatible server
@@ -73,6 +73,8 @@ Commands:
         contacted and the given JSON description is used instead.
         --report-json writes the outcome (status, degrees of freedom,
         bounding box, volume) as JSON, e.g. for scoring prompts.
+        An HTTP error code from the server is retried with growing pauses,
+        forever unless --http-retries limits it (0 = never retry).
         --edit changes the active sketch of an existing file instead of
         creating a new one; --print-sketch prints that sketch as JSON.
 )");

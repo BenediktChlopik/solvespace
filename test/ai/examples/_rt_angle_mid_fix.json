@@ -1,0 +1,134 @@
+{
+ "entities": [
+  {
+   "id": "L1",
+   "type": "line",
+   "p1": [
+    0,
+    0
+   ],
+   "p2": [
+    30,
+    0
+   ]
+  },
+  {
+   "id": "L2",
+   "type": "line",
+   "p1": [
+    30,
+    0
+   ],
+   "p2": [
+    10,
+    20
+   ]
+  },
+  {
+   "id": "L3",
+   "type": "line",
+   "p1": [
+    10,
+    20
+   ],
+   "p2": [
+    0,
+    0
+   ]
+  },
+  {
+   "id": "L4",
+   "type": "line",
+   "p1": [
+    0,
+    0
+   ],
+   "p2": [
+    15,
+    10
+   ],
+   "construction": true
+  },
+  {
+   "id": "P",
+   "type": "circle",
+   "center": [
+    15,
+    0
+   ],
+   "r": 1,
+   "construction": true
+  }
+ ],
+ "constraints": [
+  {
+   "type": "coincident",
+   "a": "L1.p2",
+   "b": "L2.p1"
+  },
+  {
+   "type": "coincident",
+   "a": "L2.p2",
+   "b": "L3.p1"
+  },
+  {
+   "type": "coincident",
+   "a": "L3.p2",
+   "b": "L1.p1"
+  },
+  {
+   "type": "fix",
+   "a": "L1.p1"
+  },
+  {
+   "type": "horizontal",
+   "a": "L1"
+  },
+  {
+   "type": "distance",
+   "a": "L1",
+   "value": 30
+  },
+  {
+   "type": "angle",
+   "a": "L1",
+   "b": "L2",
+   "value": 135
+  },
+  {
+   "type": "distance",
+   "a": "L3",
+   "value": 25
+  },
+  {
+   "type": "coincident",
+   "a": "L4.p1",
+   "b": "L1.p1"
+  },
+  {
+   "type": "midpoint",
+   "a": "L4.p2",
+   "b": "L2"
+  },
+  {
+   "type": "coincident",
+   "a": "P.c",
+   "b": "L1"
+  },
+  {
+   "type": "radius",
+   "a": "P",
+   "value": 1
+  },
+  {
+   "type": "distance_x",
+   "a": "L1.p1",
+   "b": "P.c",
+   "value": 15
+  }
+ ],
+ "extrude": {
+  "depth": 6,
+  "symmetric": true
+ }
+}
