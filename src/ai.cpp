@@ -901,4 +901,48 @@ bool AiCommand(const std::vector<std::string> &args) {
     return AiRun(prompt, opt, out);
 }
 
+//-----------------------------------------------------------------------------
+// Helpers for the GUI (aigui.cpp)
+//-----------------------------------------------------------------------------
+std::vector<AiChatMessage> AiInitialMessages(const std::string &prompt) {
+    return {{"system", SYSTEM_PROMPT}, {"user", prompt}};
+}
+
+void AiAddCorrection(std::vector<AiChatMessage> *msgs, const std::string &reply,
+                     const std::string &report) {
+    msgs->push_back({"assistant", reply});
+    msgs->push_back({"user", "The previous answer was rejected:\n" + report +
+                             "\nReturn the full corrected JSON object only."});
+}
+
+bool AiChat(const AiOptions &opt, const std::vector<AiChatMessage> &msgs, std::string *reply,
+            std::string *err) {
+    std::vector<ChatMsg> m;
+    for(const AiChatMessage &x : msgs) m.push_back({x.role, x.content});
+    return LlmChat(opt, m, reply, err);
+}
+
+bool AiListModels(const AiOptions &opt, std::vector<std::string> *models, std::string *err) {
+    bool ollama = (opt.api != "openai");
+    std::string resp;
+    if(!HttpRequest("GET", opt.apiKey, opt.endpoint, ollama ? "/api/tags" : "/v1/models", "",
+                    std::min(opt.timeoutSec, 15), &resp, err)) return false;
+    Json j; std::string perr;
+    if(!JsonParser(resp).Parse(&j, &perr)) { *err = "bad model list: " + perr; return false; }
+    const Json *list = j.Get(ollama ? "models" : "data");
+    if(!list || list->t != Json::ARR) { *err = "unexpected model list format"; return false; }
+    models->clear();
+    for(const Json &m : list->a) {
+        const Json *n = m.Get(ollama ? "name" : "id");
+        if(n && n->t == Json::STR && !n->s.empty()) models->push_back(n->s);
+    }
+    return true;
+}
+
+// Main thread only: replaces the current document by the model's answer.
+int AiBuildDocument(const std::string &reply, std::string *report, std::string *json) {
+    *json = ExtractJson(reply);
+    return (int)BuildFromText(*json, report);
+}
+
 } // namespace SolveSpace

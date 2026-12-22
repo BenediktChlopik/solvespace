@@ -40,6 +40,24 @@ bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &o
 // and for testing.
 bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath);
 
+// --- Building blocks for the GUI window (see aigui.cpp) --------------------
+
+struct AiChatMessage { std::string role, content; };
+
+std::vector<AiChatMessage> AiInitialMessages(const std::string &prompt);
+void AiAddCorrection(std::vector<AiChatMessage> *msgs, const std::string &reply,
+                     const std::string &report);
+
+// Network only: touch no SolveSpace state, so they may run on a worker thread.
+bool AiChat(const AiOptions &opt, const std::vector<AiChatMessage> &msgs, std::string *reply,
+            std::string *err);
+bool AiListModels(const AiOptions &opt, std::vector<std::string> *models, std::string *err);
+
+// Main thread only. Replaces the current document (like File -> New) by the
+// model built from `reply`. Returns 0 = ok, 1 = usable but incomplete (e.g.
+// under-constrained), 2 = failed. `report` explains problems for the model.
+int AiBuildDocument(const std::string &reply, std::string *report, std::string *json);
+
 // Entry point for `solvespace-cli ai-sketch ...`
 bool AiCommand(const std::vector<std::string> &args);
 
