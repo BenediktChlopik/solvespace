@@ -19,12 +19,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <functional>
 #include <map>
 #include <sstream>
 #include <thread>
 
 #ifndef _WIN32
+#   include <fcntl.h>
+#   include <sys/file.h>
 #   include <netdb.h>
 #   include <sys/socket.h>
 #   include <sys/time.h>
@@ -182,6 +185,9 @@ std::string ExtractJson(const std::string &text) {
 //-----------------------------------------------------------------------------
 // Tiny HTTP/1.1 client (plain http only: the LLM server is local)
 //-----------------------------------------------------------------------------
+// Seconds from the Retry-After header of the last response on this thread (0 = none).
+thread_local int g_retryAfterSec = 0;
+
 #ifndef _WIN32
 bool HttpRequest(const char *method, const std::string &apiKey,
                  const std::string &endpoint, std::string path, const std::string &body,
@@ -262,6 +268,11 @@ bool HttpRequest(const char *method, const std::string &apiKey,
 
     std::string lhead = head;
     for(char &c : lhead) c = (char)tolower((unsigned char)c);
+    g_retryAfterSec = 0;
+    size_t ra = lhead.find("retry-after:");
+    if(ra != std::string::npos) {
+        g_retryAfterSec = std::max(0, std::min(600, atoi(lhead.c_str() + ra + 12)));
+    }
     if(lhead.find("transfer-encoding: chunked") != std::string::npos) {
         std::string dec;
         size_t pos = 0;
@@ -295,8 +306,43 @@ bool HttpRequest(const char *, const std::string &, const std::string &, std::st
 
 struct ChatMsg { std::string role, content; };
 
+// At most opt.maxParallel requests in flight for one endpoint, across all processes on this
+// machine (many agents sharing one small local model): a slot is a lock on one of N files.
+class Slot {
+public:
+    Slot(const AiOptions &opt, const std::atomic<bool> *cancel) {
+#ifndef _WIN32
+        if(opt.maxParallel <= 0) return;
+        const char *tmp = getenv("TMPDIR");
+        std::string base = std::string(tmp && *tmp ? tmp : "/tmp") + "/solvespace-ai-" +
+                           std::to_string(std::hash<std::string>()(opt.endpoint) % 1000000) + ".slot";
+        for(;;) {
+            for(int i = 0; i < opt.maxParallel; i++) {
+                int f = open((base + std::to_string(i)).c_str(), O_CREAT | O_RDWR, 0600);
+                if(f < 0) continue;
+                if(flock(f, LOCK_EX | LOCK_NB) == 0) { fd = f; return; }
+                close(f);
+            }
+            if(cancel && *cancel) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+#else
+        (void)opt; (void)cancel;
+#endif
+    }
+    ~Slot() {
+#ifndef _WIN32
+        if(fd >= 0) { flock(fd, LOCK_UN); close(fd); }
+#endif
+    }
+    Slot(const Slot &) = delete;
+    Slot &operator=(const Slot &) = delete;
+private:
+    int fd = -1;
+};
+
 bool LlmChatOnce(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::string *content,
-                 std::string *err) {
+                 std::string *err, const std::atomic<bool> *cancel = nullptr) {
     std::ostringstream b;
     b << "{\"model\":" << JsonEscape(opt.model) << ",\"stream\":false,\"messages\":[";
     for(size_t i = 0; i < msgs.size(); i++) {
@@ -306,15 +352,26 @@ bool LlmChatOnce(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::st
     }
     b << "]";
     bool ollama = (opt.api != "openai");
-    if(ollama) b << ",\"format\":\"json\",\"options\":{\"temperature\":" << opt.temperature << "}";
-    else       b << ",\"temperature\":" << opt.temperature
-                 << ",\"response_format\":{\"type\":\"json_object\"}";
+    if(ollama) {
+        // Without num_ctx Ollama silently cuts the prompt to its own default window.
+        b << ",\"format\":\"json\",\"options\":{\"temperature\":" << opt.temperature;
+        if(opt.contextTokens > 0) b << ",\"num_ctx\":" << opt.contextTokens;
+        if(opt.maxOutputTokens > 0) b << ",\"num_predict\":" << opt.maxOutputTokens;
+        b << "}";
+    } else {
+        b << ",\"temperature\":" << opt.temperature
+          << ",\"response_format\":{\"type\":\"json_object\"}";
+        if(opt.maxOutputTokens > 0) b << ",\"max_tokens\":" << opt.maxOutputTokens;
+    }
     b << "}";
 
     std::string resp;
-    if(!HttpRequest("POST", opt.apiKey, opt.endpoint,
-                    ollama ? "/api/chat" : "/v1/chat/completions", b.str(),
-                    opt.timeoutSec, &resp, err)) return false;
+    {
+        Slot slot(opt, cancel);
+        if(!HttpRequest("POST", opt.apiKey, opt.endpoint,
+                        ollama ? "/api/chat" : "/v1/chat/completions", b.str(),
+                        opt.timeoutSec, &resp, err)) return false;
+    }
 
     Json j; std::string perr;
     if(!JsonParser(resp).Parse(&j, &perr)) { *err = "bad LLM response: " + perr; return false; }
@@ -330,18 +387,37 @@ bool LlmChatOnce(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::st
 // An HTTP error code from the provider (overloaded, still loading a model, restarting, ...) is
 // retried with growing pauses (1 s, 2 s, 4 s ... at most 30 s), without a limit unless
 // opt.httpRetries says otherwise. Other errors (no connection, timeout, bad answer) are final.
+bool LooksLikeContextOverflow(const std::string &err) {
+    std::string l = err;
+    for(char &c : l) c = (char)tolower((unsigned char)c);
+    for(const char *k : {"context length", "context window", "context size", "maximum context",
+                         "too many tokens", "token limit", "too long", "n_ctx", "num_ctx",
+                         "exceeds the", "prompt is too"}) {
+        if(l.find(k) != std::string::npos) return true;
+    }
+    return false;
+}
+
 bool LlmChat(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::string *content,
              std::string *err, const std::atomic<bool> *cancel = nullptr,
              const std::function<void(const std::string &)> &onRetry = nullptr) {
+    static thread_local std::mt19937 rng{std::random_device{}()};
     int delayMs = std::max(1, opt.retryDelayMs);
     for(int attempt = 0;; attempt++) {
-        if(LlmChatOnce(opt, msgs, content, err)) return true;
+        if(cancel && *cancel) { *err = "cancelled"; return false; }
+        if(LlmChatOnce(opt, msgs, content, err, cancel)) return true;
         bool httpError = err->rfind("LLM server returned HTTP", 0) == 0;
-        if(!httpError || (opt.httpRetries >= 0 && attempt >= opt.httpRetries)) return false;
+        // A request that is too big for the model will not get smaller by waiting.
+        if(!httpError || LooksLikeContextOverflow(*err) ||
+           (opt.httpRetries >= 0 && attempt >= opt.httpRetries)) return false;
+        // Many clients hitting the same overloaded server must not retry in lockstep:
+        // +-25 % jitter, and the server's own Retry-After if it gives one.
+        int wait = (int)(delayMs * std::uniform_real_distribution<double>(0.75, 1.25)(rng));
+        if(g_retryAfterSec > 0) wait = std::max(wait, g_retryAfterSec * 1000);
         std::string why = err->substr(0, 80);
         if(onRetry) onRetry("retry " + std::to_string(attempt + 1) + " in " +
-                            std::to_string((delayMs + 999) / 1000) + " s after: " + why);
-        for(int waited = 0; waited < delayMs; waited += 50) {
+                            std::to_string((wait + 999) / 1000) + " s after: " + why);
+        for(int waited = 0; waited < wait; waited += 50) {
             if(cancel && *cancel) { *err = "cancelled"; return false; }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
@@ -483,6 +559,36 @@ answer:
  {"type":"distance","a":"L2.p1","b":"L3.p1","value":20}],
 "extrude":{"depth":5}}
 )PROMPT";
+
+// Short version for small context windows (about a third of the size).
+const char *SYSTEM_PROMPT_COMPACT = R"PROMPT(You are the CAD assistant in SolveSpace. Turn the request into ONE 2D sketch on the XY plane plus an optional extrusion. Reply with one JSON object only: no prose, no ``` fences, no comments. Units: mm and degrees. Points are [x,y]. ORIGIN is [0,0].
+
+Request: "description: ..." and "current_sketch: none" (new sketch) or the JSON of the existing sketch. To change a sketch, answer with the COMPLETE changed JSON: keep all ids and everything the change does not touch, change the constraint values (not only coordinates). A missing "extrude" keeps the existing one.
+
+Schema (text after // is not part of the answer):
+{"entities":[
+ {"id":"R1","type":"rectangle","p1":[x,y],"p2":[x,y]},  // lower-left, upper-right
+ {"id":"L1","type":"line","p1":[x,y],"p2":[x,y]},
+ {"id":"C1","type":"circle","center":[x,y],"r":n},
+ {"id":"A1","type":"arc","center":[x,y],"p1":[x,y],"p2":[x,y]},  // counter-clockwise p1 to p2
+ ...  any entity may have "construction":true ],
+ "constraints":[{"type":T,"a":REF,"b":REF,"value":n}, ...],
+ "extrude":{"depth":n,"symmetric":false}}  // optional
+Constraint types: coincident(a,b: two points, or point on line/circle) horizontal(a) vertical(a) (or a,b two points) parallel(a,b) perpendicular(a,b) equal(a,b: length or radius) distance(a,b points; or a = line: its length; value>0) distance_x / distance_y (a,b: b-a, signed) diameter(a) radius(a) angle(a,b lines) midpoint(a point,b line) fix(a point). Only distance, distance_x, distance_y, diameter, radius and angle have "value".
+REF: id "L1"; points "L1.p1" "L1.p2" "C1.c" "A1.p1" "A1.p2" "ORIGIN"; rectangle corners "R1.p1" lower-left, "R1.p2" lower-right, "R1.p3" upper-right, "R1.p4" upper-left; sides "R1.bottom" "R1.right" "R1.top" "R1.left".
+
+Rules:
+- Coordinates are only starting values; the constraints decide. Constrain every size and position exactly once.
+- Anchor a point to ORIGIN. A rectangle needs 4 constraints (x, y, width, height), a circle 3 (x, y, diameter), a line 4, an arc 5.
+- Close contours with coincident. A circle inside the outer contour is a hole.
+- Position circles with distance_x and distance_y from a corner (negative from the right or top side), then give the diameter.
+- Add "extrude" only when a thickness or height is asked; symmetric:true goes half to each side.
+
+EXAMPLE 1
+description: plate 80x50 mm, 5 mm thick, 4 holes of 4 mm diameter, 6 mm from the edges
+current_sketch: none
+answer:
+{"entities":[{"id":"R1","type":"rectangle","p1":[0,0],"p2":[80,50]},{"id":"H1","type":"circle","center":[6,6],"r":2},{"id":"H2","type":"circle","center":[74,6],"r":2},{"id":"H3","type":"circle","center":[74,44],"r":2},{"id":"H4","type":"circle","center":[6,44],"r":2}],"constraints":[{"type":"coincident","a":"R1.p1","b":"ORIGIN"},{"type":"distance","a":"R1.p1","b":"R1.p2","value":80},{"type":"distance","a":"R1.p2","b":"R1.p3","value":50},{"type":"distance_x","a":"R1.p1","b":"H1.c","value":6},{"type":"distance_y","a":"R1.p1","b":"H1.c","value":6},{"type":"diameter","a":"H1","value":4},{"type":"distance_x","a":"R1.p2","b":"H2.c","value":-6},{"type":"distance_y","a":"R1.p2","b":"H2.c","value":6},{"type":"diameter","a":"H2","value":4},{"type":"distance_x","a":"R1.p3","b":"H3.c","value":-6},{"type":"distance_y","a":"R1.p3","b":"H3.c","value":-6},{"type":"diameter","a":"H3","value":4},{"type":"distance_x","a":"R1.p4","b":"H4.c","value":6},{"type":"distance_y","a":"R1.p4","b":"H4.c","value":-6},{"type":"diameter","a":"H4","value":4}],"extrude":{"depth":5}})PROMPT";
 
 //-----------------------------------------------------------------------------
 // JSON -> SolveSpace model
@@ -997,7 +1103,7 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
 //-----------------------------------------------------------------------------
 std::string Num9(double v) {
     char b[40];
-    snprintf(b, sizeof b, "%.9g", std::fabs(v) < 1e-9 ? 0.0 : v);
+    snprintf(b, sizeof b, "%.7g", std::fabs(v) < 1e-7 ? 0.0 : v);
     return b;
 }
 
@@ -1308,22 +1414,32 @@ bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath,
     return Save(outPath);
 }
 
-bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &outPath,
+bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string &outPath,
            const std::string &editFile) {
+    AiOptions opt = optIn;
+    auto fail = [&](const std::string &why) {
+        fprintf(stderr, "[ai] %s\n", why.c_str());
+        SetReport(Status::HARD, why, nullptr);   // agents read this from --report-json
+        return false;
+    };
     AiPrompt pr;
     if(!opt.promptFile.empty()) {
         std::string perr;
-        if(!AiLoadPrompt(opt.promptFile, &pr, &perr)) {
-            fprintf(stderr, "[ai] %s\n", perr.c_str());
-            return false;
-        }
+        if(!AiLoadPrompt(opt.promptFile, &pr, &perr)) return fail(perr);
     }
     const bool editing = !editFile.empty();
     std::string current;
     if(editing) { if(!LoadForEdit(editFile, &current)) return false; }
     else SS.Init();
-    std::vector<ChatMsg> msgs;
-    for(const AiChatMessage &m : AiInitialMessages(prompt, current, &pr)) msgs.push_back({m.role, m.content});
+
+    AiPlan plan;
+    std::string perr;
+    if(!AiPlanMessages(opt, prompt, current, opt.promptFile.empty() ? nullptr : &pr, &plan, &perr))
+        return fail(perr);
+    fprintf(stderr, "[ai] %s\n", plan.note.c_str());
+    opt.maxOutputTokens = plan.outputTokens;
+    std::vector<AiChatMessage> msgs = plan.msgs;
+    const size_t keep = msgs.size();      // the request itself; corrections are re-added after it
     std::string softJson;
 
     for(int attempt = 0; attempt <= opt.retries; attempt++) {
@@ -1331,9 +1447,21 @@ bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &o
         fprintf(stderr, "[ai] asking %s (%s), attempt %d/%d ...\n", opt.model.c_str(),
                 opt.endpoint.c_str(), attempt + 1, opt.retries + 1);
         auto note = [](const std::string &m) { fprintf(stderr, "[ai] %s\n", m.c_str()); };
-        if(!LlmChat(opt, msgs, &reply, &err, nullptr, note)) {
-            fprintf(stderr, "[ai] error: %s\n", err.c_str());
-            return false;
+        std::vector<ChatMsg> cm;
+        for(const AiChatMessage &m : msgs) cm.push_back({m.role, m.content});
+        if(!LlmChat(opt, cm, &reply, &err, nullptr, note)) {
+            // The server says the request does not fit: switch to the compact prompt once.
+            if(AiLooksLikeContextOverflow(err) && opt.promptFile.empty() && plan.profile == "full" &&
+               opt.profile == "auto") {
+                fprintf(stderr, "[ai] the server rejected the request as too large; using the compact prompt\n");
+                opt.profile = "compact";
+                AiPlan p2; std::string e2;
+                if(!AiPlanMessages(opt, prompt, current, nullptr, &p2, &e2)) return fail(e2);
+                plan = p2; opt.maxOutputTokens = plan.outputTokens;
+                msgs = plan.msgs; attempt--;
+                continue;
+            }
+            return fail("LLM error: " + err);
         }
         std::string json = ExtractJson(reply);
         std::string unused;
@@ -1346,9 +1474,7 @@ bool AiRun(const std::string &prompt, const AiOptions &opt, const std::string &o
             return Save(outPath);
         }
         if(st == Status::SOFT) softJson = json;
-        msgs.push_back({"assistant", reply});
-        msgs.push_back({"user", "The previous answer was rejected:\n" + report +
-                                "\nReturn the full corrected JSON object only."});
+        AiAddCorrection(&msgs, keep, reply, report, opt);
     }
     if(!softJson.empty()) {
         std::string report, unused;
@@ -1387,6 +1513,9 @@ bool AiCommand(const std::vector<std::string> &args) {
         else if(a == "--report-json") reportJson = need(i);
         else if(a == "--prompt-file") opt.promptFile = need(i);
         else if(a == "--http-retries") opt.httpRetries = atoi(need(i).c_str());
+        else if(a == "--context") opt.contextTokens = std::max(0, atoi(need(i).c_str()));
+        else if(a == "--prompt-profile") opt.profile = need(i);
+        else if(a == "--max-parallel") opt.maxParallel = std::max(0, atoi(need(i).c_str()));
         else if(a == "--retry-delay") opt.retryDelayMs = std::max(1, atoi(need(i).c_str()));
         else if(a == "--edit") editFile = need(i);
         else if(a == "--print-sketch") printSketch = true;
@@ -1407,6 +1536,9 @@ bool AiCommand(const std::vector<std::string> &args) {
     };
     if(!fromJson.empty()) return finish(AiRunFromJsonFile(fromJson, out, editFile));
     if(prompt.empty()) { fprintf(stderr, "ai-sketch: --prompt \"<description>\" is required.\n"); return false; }
+    if(opt.profile != "auto" && opt.profile != "full" && opt.profile != "compact") {
+        fprintf(stderr, "ai-sketch: --prompt-profile must be auto, full or compact.\n"); return false;
+    }
     if(opt.api != "ollama" && opt.api != "openai") {
         fprintf(stderr, "ai-sketch: --api must be 'ollama' or 'openai'.\n"); return false;
     }
@@ -1423,12 +1555,15 @@ static std::string UserTurn(const std::string &description, const std::string &c
            (currentSketch.empty() ? std::string("none") : currentSketch);
 }
 
-std::vector<AiChatMessage> AiInitialMessages(const std::string &description,
-                                             const std::string &currentSketch,
-                                             const AiPrompt *prompt) {
+int AiEstimateTokens(const std::string &text) { return (int)(text.size() / 2.8) + 1; }
+
+bool AiLooksLikeContextOverflow(const std::string &err) { return LooksLikeContextOverflow(err); }
+
+static std::vector<AiChatMessage> BuildMessages(const std::string &system, const AiPrompt *prompt,
+                                                const std::string &description,
+                                                const std::string &currentSketch) {
     std::vector<AiChatMessage> m;
-    m.push_back({"system", (prompt && !prompt->system.empty()) ? prompt->system
-                                                               : std::string(SYSTEM_PROMPT)});
+    m.push_back({"system", system});
     if(prompt) {
         for(const AiPrompt::Demo &d : prompt->demos) {
             m.push_back({"user", UserTurn(d.description, d.currentSketch)});
@@ -1437,6 +1572,74 @@ std::vector<AiChatMessage> AiInitialMessages(const std::string &description,
     }
     m.push_back({"user", UserTurn(description, currentSketch)});
     return m;
+}
+
+static int MessageTokens(const std::vector<AiChatMessage> &m) {
+    int t = 0;
+    for(const AiChatMessage &x : m) t += AiEstimateTokens(x.content) + 6;   // + role/template overhead
+    return t;
+}
+
+// Room to keep for the answer: a changed sketch is returned in full, so it is as large as the
+// sketch that was sent (plus what the change adds).
+static int OutputReserve(const AiOptions &opt, const std::string &currentSketch) {
+    int ctx = std::max(opt.contextTokens, 512);
+    int r = std::max(512, std::min(2048, ctx / 4));
+    if(!currentSketch.empty()) r = std::max(r, (int)(AiEstimateTokens(currentSketch) * 1.3) + 256);
+    return r;
+}
+
+bool AiPlanMessages(const AiOptions &opt, const std::string &description,
+                    const std::string &currentSketch, const AiPrompt *prompt, AiPlan *out,
+                    std::string *err) {
+    struct Cand { const char *name; std::string system; };
+    std::vector<Cand> cands;
+    if(prompt && !prompt->system.empty()) {
+        cands.push_back({"custom", prompt->system});
+    } else {
+        if(opt.profile != "compact") cands.push_back({"full", SYSTEM_PROMPT});
+        if(opt.profile != "full")    cands.push_back({"compact", SYSTEM_PROMPT_COMPACT});
+    }
+    int ctx = opt.contextTokens, reserve = OutputReserve(opt, currentSketch), needed = 0;
+    for(const Cand &c : cands) {
+        std::vector<AiChatMessage> m = BuildMessages(c.system, prompt, description, currentSketch);
+        int tok = MessageTokens(m);
+        needed = std::max(needed, tok + reserve);
+        if(ctx <= 0 || tok + reserve <= ctx) {
+            out->msgs = m;
+            out->profile = c.name;
+            out->promptTokens = tok;
+            out->outputTokens = reserve;
+            out->note = ssprintf("prompt '%s': about %d tokens, up to %d for the answer (context %d)",
+                                 c.name, tok, reserve, ctx);
+            return true;
+        }
+    }
+    // Report the smallest requirement, not the largest.
+    int smallest = 1 << 30;
+    for(const Cand &c : cands)
+        smallest = std::min(smallest, MessageTokens(BuildMessages(c.system, prompt, description,
+                                                                  currentSketch)) + reserve);
+    *err = ssprintf("The request needs about %d tokens (prompt, %s and room for the answer) but the "
+                    "context window is %d. Use a model/setting with a larger context (--context), "
+                    "a shorter description%s.", smallest,
+                    currentSketch.empty() ? "description" : "the current sketch", ctx,
+                    currentSketch.empty() ? "" : ", or a smaller sketch");
+    (void)needed;
+    return false;
+}
+
+void AiAddCorrection(std::vector<AiChatMessage> *msgs, size_t keep, const std::string &reply,
+                     const std::string &report, const AiOptions &opt) {
+    if(msgs->size() > keep) msgs->resize(keep);
+    std::string rep = report.size() > 900 ? report.substr(0, 900) + " ..." : report;
+    // Echo the rejected answer only if it still fits next to the answer that is asked for.
+    int used = MessageTokens(*msgs) + AiEstimateTokens(rep) + 40;
+    int room = opt.contextTokens - used - std::max(512, opt.maxOutputTokens);
+    bool echo = opt.contextTokens <= 0 || AiEstimateTokens(reply) < room;
+    msgs->push_back({"assistant", echo ? reply : std::string("(previous answer omitted, it was too long)")});
+    msgs->push_back({"user", "The previous answer was rejected:\n" + rep +
+                             "\nReturn the full corrected JSON object only."});
 }
 
 bool AiLoadPrompt(const std::string &path, AiPrompt *out, std::string *err) {
@@ -1465,13 +1668,6 @@ bool AiLoadPrompt(const std::string &path, AiPrompt *out, std::string *err) {
     }
     *out = p;
     return true;
-}
-
-void AiAddCorrection(std::vector<AiChatMessage> *msgs, const std::string &reply,
-                     const std::string &report) {
-    msgs->push_back({"assistant", reply});
-    msgs->push_back({"user", "The previous answer was rejected:\n" + report +
-                             "\nReturn the full corrected JSON object only."});
 }
 
 bool AiChat(const AiOptions &opt, const std::vector<AiChatMessage> &msgs, std::string *reply,

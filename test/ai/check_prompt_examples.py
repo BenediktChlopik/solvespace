@@ -10,12 +10,16 @@ import json, os, re, subprocess, sys, tempfile
 
 cli = sys.argv[1]
 src = open(os.path.join(os.path.dirname(__file__), "..", "..", "src", "ai.cpp")).read()
-prompt = re.search(r'R"PROMPT\((.*?)\)PROMPT"', src, re.S).group(1)
-examples = re.findall(r"^EXAMPLE \d\ndescription: [^\n]*\ncurrent_sketch: ([^\n]*)\nanswer:\n(\{.*?\})\n(?=\n|\Z)",
+prompts = re.findall(r'R"PROMPT\((.*?)\)PROMPT"', src, re.S)
+assert len(prompts) == 2, "expected the full and the compact prompt"
+examples = []
+for prompt in prompts:
+  examples += re.findall(r"^EXAMPLE \d\ndescription: [^\n]*\ncurrent_sketch: ([^\n]*)\nanswer:\n(\{.*?\})\n?(?=\n|\Z)",
                       prompt, re.S | re.M)
-expected = [([80, 50, 5], 4), ([40, 10, 3], 3), ([60, 20, 5], 3)]   # bbox, depth (info only)
-assert len(examples) == 3, f"found {len(examples)} examples"
+expected = [([80, 50, 5], 4), ([40, 10, 3], 3), ([60, 20, 5], 3), None]   # bbox, depth (info only)
+assert len(examples) == 4, f"found {len(examples)} examples"
 td = tempfile.mkdtemp()
+examples_bbox_of_plate = [80, 50, 5]   # filled below if the compact example differs
 bad = 0
 
 def build(js, name, base=None):
@@ -34,7 +38,7 @@ for i, (cur, ans) in enumerate(examples):
         json.loads(cur)
         _, base = build(cur, f"cur{i}")
     rep, _ = build(ans, f"ex{i}", base)
-    want = expected[i][0]
+    want = expected[i][0] if expected[i] else examples_bbox_of_plate
     ok = (rep["status"] == "ok" and rep["dof"] == 0 and rep["solid"]
           and all(abs(a - b) < 0.01 for a, b in zip(rep["bbox"], want)))
     print(f"example {i + 1}: {'ok' if ok else 'FAILED'}  {rep['bbox']} {rep['status']} dof={rep['dof']}")

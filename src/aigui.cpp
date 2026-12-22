@@ -51,6 +51,9 @@ struct AiGuiState {
 
     std::shared_ptr<Job> job;
     std::vector<AiChatMessage> msgs;   // conversation of the running generation
+    size_t keepMsgs = 0;               // the request part of msgs; corrections are re-added after it
+    AiPlan plan;
+    std::string current;               // sketch sent to the model (edit mode)
     int attempt = 0;
     Platform::TimerRef timer;
 };
@@ -60,7 +63,7 @@ AiGuiState G;
 const char *KEY_ENDPOINT = "AiEndpoint", *KEY_API = "AiApi", *KEY_MODEL = "AiModel",
            *KEY_KEY = "AiApiKey", *KEY_TEMP = "AiTemperature", *KEY_RETRIES = "AiRetries",
            *KEY_PROMPT = "AiPrompt", *KEY_EDITMODE = "AiEditMode",
-           *KEY_PROMPTFILE = "AiPromptFile";
+           *KEY_PROMPTFILE = "AiPromptFile", *KEY_CONTEXT = "AiContext";
 
 void Load() {
     if(G.loaded) return;
@@ -76,6 +79,7 @@ void Load() {
     G.prompt          = s->ThawString(KEY_PROMPT, "");
     G.editMode        = s->ThawInt(KEY_EDITMODE, 1) != 0;
     G.promptFile      = s->ThawString(KEY_PROMPTFILE, "");
+    G.opt.contextTokens = (int)s->ThawInt(KEY_CONTEXT, 8192);
     if(G.opt.api != "ollama") G.opt.api = "openai";
 }
 
@@ -90,6 +94,7 @@ void Save() {
     s->FreezeString(KEY_PROMPT, G.prompt);
     s->FreezeInt(KEY_EDITMODE, G.editMode ? 1 : 0);
     s->FreezeString(KEY_PROMPTFILE, G.promptFile);
+    s->FreezeInt(KEY_CONTEXT, (uint32_t)G.opt.contextTokens);
 }
 
 bool Busy() { return G.job != nullptr; }
@@ -121,9 +126,10 @@ void StartChat() {
     std::shared_ptr<Job> job = std::make_shared<Job>();
     job->kind = Job::CHAT;
     job->opt  = G.opt;
+    job->opt.maxOutputTokens = G.plan.outputTokens;
     job->msgs = G.msgs;
-    G.status  = ssprintf("asking %s (attempt %d/%d)...", G.opt.model.c_str(),
-                         G.attempt + 1, G.opt.retries + 1);
+    G.status  = ssprintf("asking %s (attempt %d/%d)... %s", G.opt.model.c_str(),
+                         G.attempt + 1, G.opt.retries + 1, G.plan.note.c_str());
     StartJob(job);
 }
 
@@ -155,6 +161,17 @@ void AiGuiPoll() {
     }
 
     if(!job->ok) {
+        // The server found the request too large for the model: retry once with the compact prompt.
+        if(AiLooksLikeContextOverflow(job->err) && G.plan.profile == "full" && !G.havePromptData) {
+            AiOptions o = G.opt; o.profile = "compact";
+            AiPlan p; std::string e;
+            if(AiPlanMessages(o, G.prompt, G.current, nullptr, &p, &e)) {
+                G.plan = p; G.msgs = p.msgs; G.keepMsgs = p.msgs.size();
+                StartChat();
+                Refresh();
+                return;
+            }
+        }
         G.status = "failed: " + job->err;
         Refresh();
         return;
@@ -178,7 +195,8 @@ void AiGuiPoll() {
         SS.unsaved = true;
     } else if(G.attempt < G.opt.retries) {
         G.attempt++;
-        AiAddCorrection(&G.msgs, job->reply, report);
+        AiOptions o = G.opt; o.maxOutputTokens = G.plan.outputTokens;
+        AiAddCorrection(&G.msgs, G.keepMsgs, job->reply, report, o);
         StartChat();
     } else {
         G.status = "rejected: " + report;
@@ -200,6 +218,7 @@ void ScreenEndpoint(int, uint32_t)    { Edit(TextWindow::Edit::AI_ENDPOINT, G.op
 void ScreenApiKey(int, uint32_t)      { Edit(TextWindow::Edit::AI_API_KEY, G.opt.apiKey); }
 void ScreenModel(int, uint32_t)       { Edit(TextWindow::Edit::AI_MODEL, G.opt.model); }
 void ScreenTemperature(int, uint32_t) { Edit(TextWindow::Edit::AI_TEMPERATURE, ssprintf("%g", G.opt.temperature)); }
+void ScreenContext(int, uint32_t)     { Edit(TextWindow::Edit::AI_CONTEXT, ssprintf("%d", G.opt.contextTokens)); }
 void ScreenRetries(int, uint32_t)     { Edit(TextWindow::Edit::AI_RETRIES, ssprintf("%d", G.opt.retries)); }
 void ScreenPrompt(int, uint32_t)      { Edit(TextWindow::Edit::AI_PROMPT, G.prompt, 3); }
 
@@ -261,8 +280,13 @@ void ScreenGenerate(int, uint32_t) {
         SS.saveFile.Clear();
     }
     G.undoCountAfter = -1;
-    G.msgs    = AiInitialMessages(G.prompt, current, G.havePromptData ? &G.promptData : nullptr);
-    G.attempt = 0;
+    G.current = current;
+    std::string perr;
+    if(!AiPlanMessages(G.opt, G.prompt, current, G.havePromptData ? &G.promptData : nullptr,
+                       &G.plan, &perr)) { G.status = perr; return; }
+    G.msgs     = G.plan.msgs;
+    G.keepMsgs = G.msgs.size();
+    G.attempt  = 0;
     StartChat();
 }
 
@@ -326,6 +350,8 @@ void TextWindow::ShowAiAssistant() {
            ssprintf("%g", G.opt.temperature).c_str(), &ScreenTemperature);
     Printf(false, "%Ft correction rounds %Fd%d %Fl%Ll%f[change]%E", G.opt.retries,
            &ScreenRetries);
+    Printf(false, "%Ft context window %Fd%d tokens %Fl%Ll%f[change]%E", G.opt.contextTokens,
+           &ScreenContext);
 
     Printf(false, "");
     Printf(false, "%Ft mode%E");
@@ -372,6 +398,7 @@ bool TextWindow::EditControlDoneForAi(const std::string &s) {
         case Edit::AI_API_KEY:     G.opt.apiKey = s; break;
         case Edit::AI_MODEL:       G.opt.model = s; break;
         case Edit::AI_TEMPERATURE: G.opt.temperature = std::min(2.0, std::max(0.0, atof(s.c_str()))); break;
+        case Edit::AI_CONTEXT:     G.opt.contextTokens = std::min(1000000, std::max(1024, atoi(s.c_str()))); break;
         case Edit::AI_RETRIES:     G.opt.retries = std::min(10, std::max(0, atoi(s.c_str()))); break;
         case Edit::AI_PROMPT:      G.prompt = s; break;
         case Edit::AI_PROMPT_FILE: G.promptFile = s; break;

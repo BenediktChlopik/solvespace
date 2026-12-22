@@ -30,7 +30,15 @@ struct AiOptions {
     std::string dumpJson;          // if set, write the accepted JSON here
     std::string promptFile;        // optional prompt override (see AiLoadPrompt)
     int         httpRetries  = -1; // retries after an HTTP error code from the server; -1 = forever
-    int         retryDelayMs = 1000; // first pause; doubles up to 30 s
+    int         retryDelayMs = 1000; // first pause; doubles up to 30 s (with jitter, or Retry-After)
+
+    // Small models: the whole conversation (prompt + request + answer) must fit the context window.
+    int         contextTokens = 8192;   // context window of the model (--context)
+    std::string profile = "auto";       // built-in prompt: "auto" (largest that fits), "full" or "compact"
+    int         maxOutputTokens = 0;    // 0 = leave to the server; set from the plan
+    // Many clients, one server: at most this many requests in flight across all processes
+    // that use the same endpoint (0 = no limit).
+    int         maxParallel = 0;
 };
 
 // A replacement system prompt plus worked examples (--prompt-file), as JSON:
@@ -72,12 +80,31 @@ bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath,
 
 struct AiChatMessage { std::string role, content; };
 
-// Messages for a first request. currentSketch (JSON) is empty when creating something new.
-std::vector<AiChatMessage> AiInitialMessages(const std::string &description,
-                                             const std::string &currentSketch = "",
-                                             const AiPrompt *prompt = nullptr);
-void AiAddCorrection(std::vector<AiChatMessage> *msgs, const std::string &reply,
-                     const std::string &report);
+// A conversation sized for the model's context window. See AiPlanMessages.
+struct AiPlan {
+    std::vector<AiChatMessage> msgs;
+    std::string profile;        // "full", "compact" or "custom" (prompt file)
+    int promptTokens = 0;       // estimate for everything sent
+    int outputTokens = 0;       // room left for the answer, also sent to the server as the limit
+    std::string note;           // one line for the user
+};
+
+// Rough token count (JSON and numbers are token-hungry: about 2.8 characters per token).
+int AiEstimateTokens(const std::string &text);
+
+// Picks the largest built-in prompt profile that leaves room for the answer in the context
+// window, or explains (false + *err) why nothing fits. A prompt file is used as is.
+bool AiPlanMessages(const AiOptions &opt, const std::string &description,
+                    const std::string &currentSketch, const AiPrompt *prompt, AiPlan *out,
+                    std::string *err);
+
+// True if a server error says that the request was too big for the model's context.
+bool AiLooksLikeContextOverflow(const std::string &err);
+
+// Replaces any earlier correction round: the conversation never grows beyond
+// [first `keep` messages] + the last answer + the correction, which keeps it small.
+void AiAddCorrection(std::vector<AiChatMessage> *msgs, size_t keep, const std::string &reply,
+                     const std::string &report, const AiOptions &opt);
 
 // Network only: touch no SolveSpace state, so they may run on a worker thread.
 // HTTP error codes from the server are retried (see AiOptions::httpRetries); set *cancel to stop

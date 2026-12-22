@@ -47,7 +47,19 @@ What is in the `ai-assistant` branch:
 * **Patient with the server**: if the server answers with an HTTP error code
   (overloaded, still loading the model, ...), the request is repeated with
   growing pauses (1 s up to 30 s) until it works; `--http-retries <n>` limits
-  that, and the window's `[cancel]` stops it.
+  that, and the window's `[cancel]` stops it. Pauses are jittered by +-25 % so
+  many clients do not hit the server in lockstep, and a `Retry-After` header is
+  honoured. A "context too long" answer is the one error that is not retried
+  (waiting cannot help): the client switches to the compact prompt once.
+* **Small context windows, many agents**: `--context <tokens>` (window setting
+  "context window", default 8192) makes the client pick the full prompt, or a
+  ~3.5k-character compact one (`--prompt-profile auto|full|compact`), reserve room
+  for the answer (`max_tokens` / `num_predict`, Ollama `num_ctx` are sent), keep the
+  correction history to one round, and refuse locally, without asking the server,
+  when sketch plus prompt cannot fit. `--max-parallel <n>` limits requests in flight
+  across all `solvespace-cli` processes on the machine for one endpoint (file locks),
+  so many agents do not stampede a single small model. `--report-json` is also written
+  on LLM and prompt errors, so agents can read the failure.
 * **Custom prompt**: the built-in system prompt works for new parts and for
   changes; `--prompt-file` / the window's prompt-file setting replace it with
   your own `{"system": "...", "demos": [...]}` JSON file.
@@ -425,6 +437,6 @@ for trying out the window as well as for tests:
 
 ```
 python3 test/ai/fake_llm.py --port 11500 --reply bad.json --reply good.json
-python3 test/ai/run_tests.py build/bin/solvespace-cli          # 41 tests, no model needed
+python3 test/ai/run_tests.py build/bin/solvespace-cli          # 53 tests, no model needed
 python3 test/ai/check_prompt_examples.py build/bin/solvespace-cli
 ```

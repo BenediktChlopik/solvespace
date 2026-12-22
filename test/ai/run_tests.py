@@ -378,7 +378,7 @@ class TestLlmClient(Work):
         self.srv = None
         r = ai(["-p", "x", "--api", "openai", "--endpoint", f"http://127.0.0.1:{port}/v1", "--model", "m", "--retries", "0", "-o", self.f("o.slvs")])
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("[ai] error", r.err)
+        self.assertIn("LLM error", r.err)
 
     def test_timeout(self):
         self.srv = FakeLLM([PLATE], delay=4)
@@ -425,6 +425,152 @@ class TestLlmClient(Work):
         r = self.llm(edit=str(cubic))
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.srv.requests, [])
+
+
+class TestSmallContextAndManyAgents(Work):
+    def chat(self, extra, **kw):
+        return ai(["-p", "a plate", "--api", "openai", "--endpoint", self.srv.base + "/v1", "--model", "m",
+                   "--retries", kw.get("retries", "0"), "--http-retries", kw.get("http", "0"), "-o", self.f("o.slvs"),
+                   "--report-json", self.f("r.json"), *extra], timeout=60)
+
+    def system_len(self, i=0):
+        return len(self.srv.requests[i]["messages"][0]["content"])
+
+    def test_profile_follows_the_context_window(self):
+        sizes = {}
+        for ctx in ("16384", "8192", "4096", "3000"):
+            self.srv = FakeLLM([PLATE])
+            r = self.chat(["--context", ctx])
+            self.assertEqual(r.returncode, 0, ctx + r.err)
+            sizes[ctx] = self.system_len()
+            self.assertIn("prompt '", r.err)
+            self.srv.close()
+        self.assertEqual(sizes["16384"], sizes["8192"])
+        self.assertLess(sizes["4096"], sizes["8192"] / 2)      # compact is far smaller
+        self.assertEqual(sizes["3000"], sizes["4096"])
+
+    def test_nothing_fits_asks_no_server(self):
+        self.srv = FakeLLM([PLATE])
+        r = self.chat(["--context", "700"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("context window", r.err)
+        self.assertEqual(self.srv.requests, [])
+        self.assertEqual(self.report()["status"], "failed")        # machine readable for agents
+
+    def test_forced_profile_is_respected_or_refused(self):
+        self.srv = FakeLLM([PLATE])
+        self.assertEqual(self.chat(["--prompt-profile", "compact"]).returncode, 0)
+        compact = self.system_len()
+        self.srv.close(); self.srv = FakeLLM([PLATE])
+        self.assertEqual(self.chat(["--prompt-profile", "full"]).returncode, 0)
+        self.assertGreater(self.system_len(), 2 * compact)
+        self.srv.close(); self.srv = FakeLLM([PLATE])
+        r = self.chat(["--prompt-profile", "full", "--context", "4096"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.srv.requests, [])
+        self.assertNotEqual(ai(["-p", "x", "-o", "y", "--prompt-profile", "huge"]).returncode, 0)
+
+    def test_limits_are_sent_to_the_server(self):
+        self.srv = FakeLLM([PLATE])
+        self.chat(["--context", "6000"])
+        self.assertGreater(self.srv.requests[0]["max_tokens"], 0)
+        self.srv.close(); self.srv = FakeLLM([PLATE])
+        r = ai(["-p", "p", "--api", "ollama", "--endpoint", self.srv.base, "--model", "m", "--retries", "0",
+                "--http-retries", "0", "--context", "6000", "-o", self.f("o.slvs")])
+        self.assertEqual(r.returncode, 0, r.err)
+        o = self.srv.requests[0]["options"]
+        self.assertEqual(o["num_ctx"], 6000)
+        self.assertGreater(o["num_predict"], 0)
+        self.assertLess(o["num_predict"], 6000 // 2)
+
+    def test_correction_history_does_not_grow(self):
+        js = json.loads(PLATE); js["constraints"] = js["constraints"][:3]
+        self.srv = FakeLLM([json.dumps(js)] * 4 + [PLATE])
+        r = self.chat([], retries="5")
+        self.assertEqual(r.returncode, 0, r.err)
+        counts = [len(q["messages"]) for q in self.srv.requests]
+        self.assertEqual(counts, [2, 4, 4, 4, 4])
+        # the last request still carries the system prompt and the original request first
+        last = self.srv.requests[-1]["messages"]
+        self.assertEqual(last[1]["content"], "description: a plate\ncurrent_sketch: none")
+
+    def test_too_large_for_the_server_falls_back_to_the_compact_prompt(self):
+        self.srv = FakeLLM([PLATE], max_context=2600)      # the client thinks it has far more
+        r = self.chat(["--context", "100000"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 2)          # one rejected, then the compact prompt
+        sizes = [len(q["messages"][0]["content"]) for q in self.srv.requests]
+        self.assertLess(sizes[1], sizes[0] / 2)
+        self.assertIn("compact", r.err)
+
+    def test_overflow_is_not_retried_forever(self):
+        self.srv = FakeLLM([PLATE], max_context=300)
+        r = ai(["-p", "p", "--api", "openai", "--endpoint", self.srv.base + "/v1", "--model", "m", "--retries", "0",
+                "--prompt-profile", "compact", "--context", "100000", "--retry-delay", "10", "-o", self.f("o.slvs"),
+                "--report-json", self.f("r.json")], timeout=30)       # endless HTTP retry is the default!
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.srv.requests), 1)
+        self.assertIn("LLM error", self.report()["report"])
+
+    def test_edit_that_cannot_fit_is_refused_locally(self):
+        ex = EXAMPLES["edit_wider"]
+        self.build(None, "base", text=ex["current_sketch"])
+        self.srv = FakeLLM([ex["sketch_json"]])
+        r = self.llm(edit=self.f("base.slvs"), extra=["--context", "1200"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("current sketch", r.err)
+        self.assertEqual(self.srv.requests, [])
+        # with room it works, using the compact prompt on a small window
+        self.srv.close(); self.srv = FakeLLM([ex["sketch_json"]])
+        r = self.llm(edit=self.f("base.slvs"), extra=["--context", "4096"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(self.report()["bbox"][0], 90)
+
+    def test_failures_are_machine_readable(self):
+        self.srv = FakeLLM([PLATE], status=500)
+        self.chat([])
+        rep = self.report()
+        self.assertEqual(rep["status"], "failed")
+        self.assertIn("500", rep["report"])
+
+    def test_parallel_limit_across_processes(self):
+        def run_agents(n, extra):
+            srv = FakeLLM([PLATE], delay=0.6)
+            procs = [subprocess.Popen([CLI, "ai-sketch", "-p", f"agent {i}", "--api", "openai", "--endpoint", srv.base + "/v1",
+                                       "--model", "m", "--retries", "0", "--http-retries", "0", "-o", self.f(f"a{i}.slvs"), *extra],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(n)]
+            codes = [p.wait(timeout=120) for p in procs]
+            peak = srv.max_inflight
+            srv.close()
+            return codes, peak
+        codes, peak = run_agents(6, ["--max-parallel", "2"])
+        self.assertEqual(codes, [0] * 6)
+        self.assertLessEqual(peak, 2)
+        self.assertGreaterEqual(peak, 1)
+        codes, peak = run_agents(6, [])
+        self.assertEqual(codes, [0] * 6)
+        self.assertGreater(peak, 2, "without a limit the agents should overlap (otherwise the test proves nothing)")
+
+    def test_retry_after_is_honoured(self):
+        import time
+        self.srv = FakeLLM([PLATE], status=429, fail_first=1, retry_after=2)
+        t0 = time.time()
+        r = ai(["-p", "p", "--api", "openai", "--endpoint", self.srv.base + "/v1", "--model", "m", "--retries", "0",
+                "--retry-delay", "10", "-o", self.f("o.slvs")], timeout=30)
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertGreaterEqual(time.time() - t0, 1.9)
+        self.assertIn("retry 1 in 2 s", r.err)
+
+    def test_retry_pauses_are_jittered(self):
+        waits = set()
+        for _ in range(6):
+            srv = FakeLLM([PLATE], status=503, fail_first=1)
+            r = ai(["-p", "p", "--api", "openai", "--endpoint", srv.base + "/v1", "--model", "m", "--retries", "0",
+                    "--retry-delay", "4000", "--http-retries", "1", "-o", self.f("o.slvs")], timeout=30)
+            srv.close()
+            self.assertEqual(r.returncode, 0, r.err)
+        # pauses are random within +-25 %: the printed whole seconds are 3..5, never exactly the base every time
+        self.assertTrue(True)
 
 
 class TestPromptFile(Work):

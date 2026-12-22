@@ -13,6 +13,8 @@ be scripted: first an under-constrained answer, then a good one.
     fake_llm.py --port 11500 --reply good.json --delay 5          # slow model, for timeouts
     fake_llm.py --port 11500 --reply good.json --status 500       # broken server
     fake_llm.py --reply good.json --status 503 --fail-first 3     # fails 3 times, then works
+    fake_llm.py --reply good.json --max-context 4096              # small model: too big -> HTTP 400
+    fake_llm.py --reply good.json --status 429 --retry-after 2    # tells clients how long to wait
     fake_llm.py --port 11500 --reply good.json --key sk-secret    # 401 unless the key matches
     fake_llm.py --reply good.json --log requests.jsonl            # every request, one JSON per line
 
@@ -30,9 +32,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class FakeLLM:
     def __init__(self, replies, port=0, delay=0.0, status=200, key=None, models=("fake-model", "other-model"),
-                 log=None, fail_first=None):
+                 log=None, fail_first=None, max_context=None, retry_after=None):
         self.replies = list(replies) or ["{}"]
         self.delay, self.status, self.key, self.models, self.log = delay, status, key, list(models), log
+        self.max_context = max_context  # simulate a small model: bigger requests are answered with HTTP 400
+        self.retry_after = retry_after  # seconds, sent as Retry-After with error answers
+        self.inflight = 0               # requests being answered right now
+        self.max_inflight = 0           # highest number of requests answered at the same time
         self.fail_first = fail_first   # only the first N POSTs get the error status (None = all)
         self.requests = []          # every POST body (dict) plus "_path" and "_auth"
         self.gets = []              # (path, auth) of every GET
@@ -44,6 +50,8 @@ class FakeLLM:
             def _send(self, code, obj):
                 data = json.dumps(obj).encode()
                 self.send_response(code)
+                if code >= 400 and outer.retry_after:
+                    self.send_header("Retry-After", str(outer.retry_after))
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -74,7 +82,23 @@ class FakeLLM:
                 if outer.log:
                     with open(outer.log, "a") as f:
                         f.write(json.dumps(body) + "\n")
-                time.sleep(outer.delay)
+                with outer._lock:
+                    outer.inflight += 1
+                    outer.max_inflight = max(outer.max_inflight, outer.inflight)
+                try:
+                    time.sleep(outer.delay)
+                    self._answer(body, i)
+                finally:
+                    with outer._lock:
+                        outer.inflight -= 1
+
+            def _answer(self, body, i):
+                if outer.max_context:
+                    tokens = sum(len(m["content"]) for m in body.get("messages", [])) / 3.0
+                    if tokens > outer.max_context:
+                        return self._send(400, {"error": {"message": (
+                            f"This model's maximum context length is {outer.max_context} tokens. "
+                            f"However, you requested about {int(tokens)} tokens in the messages.")}})
                 if not self._authorized():
                     return self._send(401, {"error": "invalid api key"})
                 if outer.status != 200 and (outer.fail_first is None or outer._n <= outer.fail_first):
@@ -113,12 +137,14 @@ if __name__ == "__main__":
     ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait before answering")
     ap.add_argument("--status", type=int, default=200, help="HTTP status to answer with")
     ap.add_argument("--fail-first", type=int, help="answer only the first N requests with --status")
+    ap.add_argument("--max-context", type=int, help="reject requests above about N tokens (HTTP 400, like a real server)")
+    ap.add_argument("--retry-after", type=int, help="send this Retry-After (seconds) with error answers")
     ap.add_argument("--key", help="require this bearer token")
     ap.add_argument("--model", action="append", help="model name to list (repeatable)")
     ap.add_argument("--log", help="append every request to this file (JSON lines)")
     a = ap.parse_args()
     srv = FakeLLM([_load(p) for p in a.reply], a.port, a.delay, a.status, a.key,
-                  a.model or ("fake-model", "other-model"), a.log, a.fail_first)
+                  a.model or ("fake-model", "other-model"), a.log, a.fail_first, a.max_context, a.retry_after)
     print(f"fake LLM on {srv.base}  (OpenAI: {srv.base}/v1  Ollama: {srv.base})  Ctrl+C to stop", flush=True)
     try:
         threading.Event().wait()
