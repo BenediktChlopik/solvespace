@@ -106,13 +106,34 @@ Documents with other groups or content the JSON cannot express are refused, not 
 ## Tests
 
 ```sh
-python3 test/ai/run_tests.py build/bin/solvespace-cli             # 72 tests, no model needed
+python3 test/ai/run_tests.py build/bin/solvespace-cli             # 79 tests, no model needed
 python3 test/ai/check_prompt_examples.py build/bin/solvespace-cli # prompt examples really build
 python3 test/ai/fake_llm.py --port 11500 --reply good.json        # fake model for the GUI
 ```
 
 `fake_llm.py` speaks the OpenAI and Ollama protocols with scripted answers, delays, error
 codes, API-key check and a simulated small context.
+
+## Editor context
+
+In the GUI the model also gets an `editor_state` line: what is selected (as ids of the sketch,
+also for faces and edges of the solid), the view (`top`, `front`, ... and which world axes point
+right/up on the screen), the plane being sketched on and the open degrees of freedom. "Make this
+hole bigger" or "move it to the left" work on the selection. The AI window stays open while you
+select (`home` leaves it). CLI: `--editor-state '<json object>'`.
+
+## Staying in sync with upstream
+
+The fork touches upstream files only with small hooks (`src/ui.h`, `src/textwin.cpp`,
+`src/textscreens.cpp`, `src/graphicswin.cpp`, `src/platform/entrycli.cpp`, `src/CMakeLists.txt`);
+the rest is new files (`src/ai*.{h,cpp}`, `test/ai/`, `.github/`, `README-AI.md`), and `README.md`
+only has a banner on top. The workflow `.github/workflows/sync-upstream.yml` runs every night (and from the
+Actions tab): it merges `solvespace/solvespace` master, builds the CLI, runs the AI tests and pushes
+only if they pass. Conflicts or failing tests change nothing and open an issue (a failing merge is
+kept on a `sync/upstream-<sha>` branch). Merges that change upstream workflow files need a
+repository secret `SYNC_TOKEN` (personal access token with the `workflow` scope); without it the
+job opens an issue instead. `ai-tests.yml` runs the same tests on every push and pull request.
+Rehearse locally: `SYNC_DRY_RUN=1 bash .github/scripts/sync-upstream.sh`.
 
 ## Limits
 
