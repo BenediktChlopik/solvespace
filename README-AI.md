@@ -141,6 +141,10 @@ Bodies are extruded sketches on the three coordinate planes, united (no revolve,
 The HTTP client is not implemented on Windows (`--from-json` works). Nothing is sent to a
 cloud service by this code.
 
+## Known SolveSpace bug (upstream, not caused by this fork)
+
+A boolean between a cylinder and a body whose face lies exactly in the plane where the cylinder starts or ends can abort SolveSpace's own geometry code: `Assertion failed: !(sb->Start()).Equals(sb->Finish())` ("Unexpected zero-length edge", `src/srf/surfinter.cpp`, `AddExactIntersectionCurve`). Seen here with a circle extruded as a union or a cut from a plane at offset 0 into a block whose face is also at 0. The code involved is unmodified upstream code, so the same input should crash the stock program; I reproduced it only with this fork's command line tool, not by hand in the GUI. The assistant avoids it for cuts: a cut that starts or ends exactly in a face of the part is rejected with a message ("start the cut outside the part"). Unions (`extrude.mode` "add") are not checked yet. A report upstream is still to be filed.
+
 ## License
 
 New files (`src/ai.h`, `src/ai.cpp`, `src/aigui.cpp`, `test/ai/`) are under the

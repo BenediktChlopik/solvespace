@@ -650,7 +650,7 @@ class TestPlanesAndBodies(Work):
                 self.assertIn(text, rep["report"])
         r, rep = self.build({"bodies": []}); self.assertIn("bodies", rep["report"])
         r, rep = self.build({"bodies": [1]}); self.assertIn("object", rep["report"])
-        r, rep = self.build({"bodies": [self.body("XY")] * 17}); self.assertIn("1 to 16", rep["report"])
+        r, rep = self.build({"bodies": [self.body("XY")] * 49}); self.assertIn("1 to 48", rep["report"])
         b = self.body("XY"); del b["extrude"]
         r, rep = self.build({"bodies": [self.body("XY", ident="A"), b]}); self.assertIn("bodies[1]", rep["report"])
 
@@ -763,6 +763,254 @@ class TestPlanesAndBodies(Work):
         for p in (full, compact):
             for word in ('"XZ"', '"YZ"', '"offset"', '"bodies"'):
                 self.assertIn(word, p)
+
+
+class TestParamsAndRepeat(Work):
+    def body(self, plane="XY", offset=0, depth=5, w=60, h=50, ident="R"):
+        return TestPlanesAndBodies.body(self, plane, offset, depth, w, h, ident)
+
+    def bbox(self, rep):
+        return rep["report"]
+
+    def test_params_and_expressions(self):
+        b = self.body(w="W", h="H/2", depth="T*2")
+        r, rep = self.build({"params": {"W": 40, "H": 30, "T": "1+1"}, **b})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("40", rep["report"]); self.assertIn("15", rep["report"]); self.assertIn("4", rep["report"])
+
+    def test_bad_expression_and_name(self):
+        r, rep = self.build({"params": {"W": 40}, **self.body(w="Q+1")})
+        self.assertNotEqual(r.returncode, 0); self.assertIn("unknown name 'Q'", rep["report"])
+        r, rep = self.build({"params": {"W": "1/0"}, **self.body()})
+        self.assertNotEqual(r.returncode, 0); self.assertIn("division by zero", rep["report"])
+        r, rep = self.build({"params": {"bad name": 1}, **self.body()})
+        self.assertNotEqual(r.returncode, 0); self.assertIn("bad parameter name", rep["report"])
+
+    def test_repeat_makes_bodies(self):
+        b = self.body(w=10, h=10, depth=5)
+        b["repeat"] = {"count": 4, "x": 30}
+        r, rep = self.build(b)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("4 bodies", rep["report"])
+        self.assertIn("100", rep["report"])   # 10 + 3*30 wide
+        self.assertEqual(len(json.loads(self.sketch_of(self.f("m.slvs")))["bodies"]), 4)
+
+    def test_repeat_in_bodies_and_offset(self):
+        b = self.body("XZ", w=10, h=10, depth=2)
+        b["repeat"] = {"count": 3, "offset": 20}
+        r, rep = self.build({"bodies": [self.body(w=100, h=100, depth=1, ident="P"), b]})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("4 bodies", rep["report"])
+
+    def test_repeat_errors(self):
+        b = self.body(); b["repeat"] = {"count": 0}
+        r, rep = self.build(b); self.assertNotEqual(r.returncode, 0); self.assertIn("repeat.count", rep["report"])
+        b = self.body(); b["repeat"] = {"count": 60, "x": 5}
+        r, rep = self.build(b); self.assertNotEqual(r.returncode, 0)
+
+    def test_repeat_fix_rejected(self):
+        b = self.body(); b["constraints"].append({"type": "fix", "a": "R.p1"}); b["repeat"] = {"count": 2, "x": 5}
+        r, rep = self.build(b); self.assertNotEqual(r.returncode, 0); self.assertIn("fix", rep["report"])
+
+
+class TestCut(Work):
+    def body(self, plane="XY", *a, **k):
+        return TestPlanesAndBodies.body(self, plane, *a, **k)
+
+    def block_with_hole(self, depth=42, mode="cut", off=-1):
+        blk = self.body("XY", 0, 10, 60, 40, "B")
+        hole = {"plane": "XZ", "offset": off, "entities": [{"id": "C", "type": "circle", "center": [30, 5], "r": 4}],
+                "constraints": [{"type": "distance_x", "a": "ORIGIN", "b": "C.c", "value": 30},
+                                {"type": "distance_y", "a": "ORIGIN", "b": "C.c", "value": 5},
+                                {"type": "radius", "a": "C", "value": 4}],
+                "extrude": {"depth": depth, "mode": mode}}
+        return {"bodies": [blk, hole]}
+
+    def test_cut_removes_volume(self):
+        import math
+        r, rep = self.build(self.block_with_hole())
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("60", rep["report"])
+        v = 60 * 40 * 10 - math.pi * 16 * 40   # the hole goes through the whole 40 mm depth
+        self.assertAlmostEqual(rep["volume"], v, delta=0.01 * v)
+        self.assertLess(rep["volume"], 60 * 40 * 10 - 1000)
+        r2 = ai(["--edit", self.f("m.slvs"), "--print-sketch"])
+        self.assertIn('"mode":"cut"', r2.stdout)
+
+    def test_cut_in_face_is_refused_not_crashing(self):
+        r, rep = self.build(self.block_with_hole(off=0))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("exactly in a face", rep["report"])
+
+    def test_add_equals_union(self):
+        r, rep = self.build(self.block_with_hole(mode="add"))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
+    def test_first_cut_rejected(self):
+        b = self.body(); b["extrude"]["mode"] = "cut"
+        r, rep = self.build(b)
+        self.assertNotEqual(r.returncode, 0); self.assertIn("cannot be the first", rep["report"])
+        r, rep = self.build({"bodies": [b, self.body()]})
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_bad_mode(self):
+        b = self.body(); b["extrude"]["mode"] = "drill"
+        r, rep = self.build(b); self.assertNotEqual(r.returncode, 0); self.assertIn("extrude.mode", rep["report"])
+
+    def test_round_trip_and_edit(self):
+        r, rep = self.build(self.block_with_hole())
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        js = json.loads(self.sketch_of(self.f("m.slvs")))
+        self.assertEqual(len(js["bodies"]), 2); self.assertEqual(js["bodies"][1]["extrude"].get("mode"), "cut")
+        # rebuild the export from scratch: same report
+        r2, rep2 = self.build(js, name="again")
+        self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+        self.assertEqual(rep["report"], rep2["report"])
+        # edit in place: wider block, hole stays
+        js["bodies"][0]["entities"][0]["p2"] = [80, 40]
+        for c in js["bodies"][0]["constraints"]:
+            if c["type"] == "distance" and c["value"] == 60: c["value"] = 80
+        r3, rep3 = self.build(js, name="e3", base=self.f("m.slvs"))
+        self.assertEqual(r3.returncode, 0, r3.stderr + r3.stdout)
+        self.assertIn("80", rep3["report"])
+
+
+class TestPatch(Work):
+    def body(self, plane="XY", *a, **k):
+        return TestPlanesAndBodies.body(self, plane, *a, **k)
+
+    def base(self):
+        parts = {"bodies": [self.body("XY", 0, 5, 60, 40, "A"), self.body("XZ", 0, 10, 20, 20, "B"), self.body("YZ", 0, 3, 40, 30, "C")]}
+        r, rep = self.build(parts, name="base")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return rep
+
+    def patch(self, ops, **kw):
+        return self.build({"patch": ops, **kw}, name="p", base=self.f("base.slvs"))
+
+    def test_set_depth(self):
+        self.base()
+        r, rep = self.patch([{"op": "set", "index": 0, "path": "extrude.depth", "value": 8}])
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        js = json.loads(self.sketch_of(self.f("p.slvs")))
+        self.assertEqual(len(js["bodies"]), 3); self.assertEqual(js["bodies"][0]["extrude"]["depth"], 8)
+
+    def test_set_constraint_value_and_expression(self):
+        self.base()
+        js0 = json.loads(self.sketch_of(self.f("base.slvs")))
+        k = [i for i, c in enumerate(js0["bodies"][1]["constraints"]) if c.get("value") == 20][0]
+        r, rep = self.patch([{"op": "set", "index": 1, "path": "constraints[%d].value" % k, "value": "W*2"}], params={"W": 15})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        js = json.loads(self.sketch_of(self.f("p.slvs")))
+        self.assertEqual(js["bodies"][1]["constraints"][k]["value"], 30)
+
+    def test_add_remove_replace(self):
+        self.base()
+        r, rep = self.patch([{"op": "add_body", "body": self.body("XY", 40, 2, 10, 10, "N")},
+                             {"op": "remove_body", "index": 2},
+                             {"op": "replace_body", "index": 1, "body": self.body("YZ", 20, 4, 15, 15, "Q")}])
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        js = json.loads(self.sketch_of(self.f("p.slvs")))
+        self.assertEqual(len(js["bodies"]), 3)
+        self.assertEqual(js["bodies"][1].get("plane"), "YZ"); self.assertEqual(js["bodies"][1].get("offset"), 20)
+
+    def test_add_repeat_body(self):
+        self.base()
+        b = self.body("XY", 40, 2, 5, 5, "N"); b["repeat"] = {"count": 3, "x": 10}
+        r, rep = self.patch([{"op": "add_body", "body": b}])
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(len(json.loads(self.sketch_of(self.f("p.slvs")))["bodies"]), 6)
+
+    def test_patch_errors(self):
+        self.base()
+        for ops, msg in (([{"op": "remove_body", "index": 7}], "index"),
+                         ([{"op": "set", "index": 0, "path": "nope.x", "value": 1}], "no \"nope\""),
+                         ([{"op": "fly"}], "unknown op"),
+                         ([{"op": "remove_body", "index": 0}, {"op": "remove_body", "index": 0}, {"op": "remove_body", "index": 0}], "every body"),
+                         ([], "non-empty")):
+            with self.subTest(ops=ops):
+                r, rep = self.patch(ops)
+                self.assertNotEqual(r.returncode, 0); self.assertIn(msg, rep["report"])
+
+    def test_patch_without_part_and_mixed_keys(self):
+        r, rep = self.build({"patch": [{"op": "remove_body", "index": 0}]})
+        self.assertNotEqual(r.returncode, 0); self.assertIn("existing part", rep["report"])
+        self.base()
+        r, rep = self.patch([{"op": "remove_body", "index": 0}], entities=[])
+        self.assertNotEqual(r.returncode, 0); self.assertIn("may only contain", rep["report"])
+
+    def test_patch_on_blank_document_adds(self):
+        Path(self.f("blank.json")).write_text(json.dumps({"entities": [], "constraints": []}))
+        # a part made from a single-sketch file: patch into a one-body part
+        r, rep = self.build(self.body("XY", 0, 5, 20, 10), name="one")
+        self.assertEqual(r.returncode, 0)
+        r, rep = self.build({"patch": [{"op": "add_body", "body": self.body("XZ", 0, 5, 20, 10, "Z")}]}, name="p1", base=self.f("one.slvs"))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(len(json.loads(self.sketch_of(self.f("p1.slvs")))["bodies"]), 2)
+
+
+class TestOutline(Work):
+    def body(self, plane="XY", *a, **k):
+        return TestPlanesAndBodies.body(self, plane, *a, **k)
+
+    def make_part(self, n=12):
+        b = self.body("XY", 0, 5, 40, 30, "A"); leg = self.body("XY", 5, 20, 6, 6, "G"); leg["repeat"] = {"count": n - 1, "offset": 20}
+        r, rep = self.build({"bodies": [b, leg]}, name="big")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return self.f("big.slvs")
+
+    def ask(self, answer, extra=(), n=12):
+        part = self.make_part(n)
+        self.srv = FakeLLM([json.dumps(answer)])
+        return self.llm(edit=part, extra=list(extra), prompt="make the third layer thicker")
+
+    def sent(self):
+        return self.srv.requests[0]["messages"][-1]["content"]
+
+    def test_outline_on_and_patch_answer(self):
+        r = self.ask({"patch": [{"op": "set", "index": 2, "path": "extrude.depth", "value": 9}]}, ["--outline", "on", "--detail", "2"])
+        self.assertEqual(r.returncode, 0, r.err)
+        sent = self.sent()
+        self.assertIn('current_sketch: {"outline":true', sent)
+        self.assertIn('"box":[[0,0,0],[40,30,5]]', sent)
+        self.assertIn('"detail":[{"i":2', sent)
+        self.assertNotIn('"i":3,"body"', sent)
+        js = json.loads(self.sketch_of(self.f("o.slvs")))
+        self.assertEqual(js["bodies"][2]["extrude"]["depth"], 9)
+
+    def test_outline_off_sends_everything(self):
+        r = self.ask({"patch": [{"op": "remove_body", "index": 11}]}, ["--outline", "off", "--context", "30000"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertNotIn('"outline":true', self.sent())
+
+    def test_auto_outline_for_small_context(self):
+        r = self.ask({"patch": [{"op": "remove_body", "index": 11}]}, ["--context", "4096", "--prompt-profile", "compact"], n=14)
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertIn('"outline":true', self.sent())
+
+    def test_outline_much_smaller_than_json(self):
+        part = self.make_part(16)
+        full = len(self.sketch_of(part))
+        self.srv = FakeLLM([json.dumps({"patch": [{"op": "remove_body", "index": 1}]})])
+        self.llm(edit=part, extra=["--outline", "on"])
+        self.assertLess(len(self.sent()), full / 3)
+
+    def test_selection_picks_the_detail_body(self):
+        part = self.make_part(4)
+        js = json.loads(self.sketch_of(part))
+        eid = js["bodies"][2]["entities"][0]["id"]
+        self.srv = FakeLLM([json.dumps({"patch": [{"op": "remove_body", "index": 1}]})])
+        self.llm(edit=part, extra=["--outline", "on", "--editor-state", json.dumps({"selected": [eid + ".p1"]})])
+        self.assertIn('"detail":[{"i":2', self.sent())
+
+    def test_bad_patch_answer_is_corrected(self):
+        part = self.make_part(4)
+        self.srv = FakeLLM([json.dumps({"patch": [{"op": "remove_body", "index": 9}]}),
+                            json.dumps({"patch": [{"op": "remove_body", "index": 1}]})])
+        r = self.llm(edit=part, extra=["--outline", "on", "--retries", "2"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertIn("index", self.srv.requests[1]["messages"][-1]["content"])
+        self.assertEqual(len(json.loads(self.sketch_of(self.f("o.slvs")))["bodies"]), 3)
 
 
 class TestEditorState(Work):

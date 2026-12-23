@@ -40,6 +40,10 @@ struct AiOptions {
     // that use the same endpoint (0 = no limit).
     int         maxParallel = 0;
     std::string editorState;   // JSON object, sent as an "editor_state:" line (empty: none)
+    // Large parts: send a short outline of the bodies instead of the whole JSON ("auto" = when the
+    // JSON would take a big part of the context window), and the full JSON of only some bodies.
+    std::string outline = "auto";   // "auto", "on" or "off"
+    std::vector<int> detail;        // bodies to send in full (besides the selected ones)
 };
 
 // A replacement system prompt plus worked examples (--prompt-file), as JSON:

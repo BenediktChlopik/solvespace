@@ -491,8 +491,16 @@ HOW TO BUILD A GOOD SKETCH
 3D PARTS: PLANES AND BODIES
 - A sketch lies on a plane: "plane":"XY" (default: sketch x = X, y = Y, the extrusion goes towards +Z), "XZ" (x = X, y = Z, goes towards +Y) or "YZ" (x = Y, y = Z, goes towards +X). "offset" (mm, default 0) moves the plane along its extrusion axis, so an XY body with offset 40 and depth 5 fills Z = 40..45. ORIGIN is the point of the plane at that offset.
 - One extruded sketch is one body: put plane, offset, entities, constraints and extrude at the top level, as before.
-- A part made of several solids (a table, a bracket, a frame) is {"bodies":[ BODY, BODY, ... ]}, at most 16, each BODY exactly like the single sketch above (plane, offset, entities, constraints, extrude). Every body needs its "extrude". Each body has its own ids and its own ORIGIN. The bodies are united into one solid. Let touching bodies overlap by a little so that they join.
+- A part made of several solids (a table, a bracket, a frame) is {"bodies":[ BODY, BODY, ... ]}, at most 48, each BODY exactly like the single sketch above (plane, offset, entities, constraints, extrude). Every body needs its "extrude". Each body has its own ids and its own ORIGIN. The bodies are united into one solid. Let touching bodies overlap by a little so that they join.
 - Work out the world position of every body first (which axis it extends along, from where to where), then choose plane, offset, sketch coordinates and depth.
+- Cut: "extrude":{"depth":d,"mode":"cut"} removes the body from everything before it (never the first body). Let a cut start about 1 mm outside the part and reach past the far side; a cut that starts or ends exactly in a face of the part is refused.
+- Parameters: {"params":{"W":60,"T":"W/10"}, ...} and then any number may be a string expression with + - * / ( ) and names (for example "depth":"T*2", "value":"W-10"). One name, one place to change.
+- Repeats: a BODY with "repeat":{"count":4,"x":50,"y":0,"offset":0} becomes 4 copies, each shifted by x/y (sketch directions) and offset (along the extrusion axis) per copy. Its constraints may pin points to ORIGIN with coincident, distance_x or distance_y; do not use "fix". Use it for legs, holes, ribs, stacked layers.
+
+
+SMALL ANSWERS FOR BIG PARTS
+- When current_sketch is {"outline":true,"bodies":[...],"detail":[...]}, the part is too large to send in full. Each outline entry has the body number "i", its plane, offset, extrude, a count of entities, and "box" = its world bounding box [[x0,y0,z0],[x1,y1,z1]]. "detail" holds the full JSON of the selected bodies.
+- Answer with a patch, not the whole part: {"patch":[OP,...]}. OPs: {"op":"add_body","body":BODY} (optional "index" = position), {"op":"replace_body","index":i,"body":BODY}, {"op":"remove_body","index":i}, {"op":"set","index":i,"path":"extrude.depth","value":12} (path like "extrude.depth", "offset", "constraints[3].value", "entities[0].p2"). Body numbers are the outline's "i" and refer to the part before the patch; operations run in order, so remove higher numbers first. The patch may also be used with a full current_sketch of several bodies. A patch only works on an existing part.
 
 THE EDITOR (optional "editor_state" line after current_sketch)
 - It tells what the user sees: "selected" = ids from current_sketch that are selected right now ("L2", "C1", "L1.p1"; a face or edge of the solid is given as the sketch item it comes from, counted in "selected_on_solid"; "selected_other" / "selected_constraints" = counts of items that have no id); "view" = what the screen shows (name top/front/right/..., screen_right / screen_up = the world axes that point right and up on the screen); "drawing_on" = plane, offset and body the user is sketching on; "free_dof" = degrees of freedom still open there.
@@ -613,7 +621,10 @@ Rules:
 - Position circles with distance_x and distance_y from a corner (negative from the right or top side), then give the diameter.
 - Add "extrude" only when a thickness or height is asked; symmetric:true goes half to each side.
 - Planes: "plane":"XY" (default; sketch x=X, y=Y, extrudes towards +Z), "XZ" (x=X, y=Z, towards +Y), "YZ" (x=Y, y=Z, towards +X); "offset" moves the plane along that axis (mm). ORIGIN is the plane's origin.
-- Several solids (table, bracket, frame): {"bodies":[BODY,...]} up to 16, each BODY = plane, offset, entities, constraints, extrude (required), own ids and ORIGIN; they are united. Work out each body's world position first; let touching bodies overlap slightly.
+- Several solids (table, bracket, frame): {"bodies":[BODY,...]} up to 48, each BODY = plane, offset, entities, constraints, extrude (required), own ids and ORIGIN; they are united. Work out each body's world position first; let touching bodies overlap slightly.
+- Cut: "extrude":{"depth":d,"mode":"cut"} removes the body from the bodies before it (not allowed first); start it ~1 mm outside the part and reach past the far side, never exactly in a face.
+- "params":{"W":60} lets numbers be expressions: "depth":"W/10". "repeat":{"count":4,"x":50,"y":0,"offset":0} on a BODY makes shifted copies (no "fix" constraints).
+- Current_sketch {"outline":true,...} = big part, only a summary (i, plane, offset, extrude, box) plus "detail" bodies: answer {"patch":[{"op":"add_body","body":B},{"op":"replace_body","index":i,"body":B},{"op":"remove_body","index":i},{"op":"set","index":i,"path":"extrude.depth","value":12}]}; indices = outline "i", ops run in order.
 - Optional "editor_state" line: "selected" = ids selected in the editor ("this"/"the selected" means them), "view" = screen_right / screen_up world axes (for left/right/up/down), "drawing_on" = plane/offset/body being sketched. Never output it.
 
 EXAMPLE 1
@@ -963,7 +974,8 @@ bool FindEditTarget(EditTarget *t, std::string *why) {
     t->sketch = sk;
     for(Group &o : SK.group) {
         if(o.h == Group::HGROUP_REFERENCES || o.h == sk) continue;
-        if(o.type == Group::Type::EXTRUDE && o.opA == sk && !t->haveExtrude) {
+        if(o.type == Group::Type::EXTRUDE && o.opA == sk && !t->haveExtrude &&
+           o.meshCombine == Group::CombineAs::UNION) {
             t->extrude = o.h; t->haveExtrude = true;
             continue;
         }
@@ -979,6 +991,7 @@ bool FindEditTarget(EditTarget *t, std::string *why) {
 struct BodyInfo {
     hGroup sketch, extrude;
     bool haveExtrude = false;
+    bool cut = false;
     int axis = 0;                // 0 XY, 1 XZ, 2 YZ
     double offset = 0;
 };
@@ -1035,8 +1048,8 @@ bool FindBodies(std::vector<BodyInfo> *out, std::string *why) {
             out->push_back(b);
         } else if(g->type == Group::Type::EXTRUDE) {
             if(out->empty() || out->back().haveExtrude || g->opA != out->back().sketch ||
-               g->meshCombine != Group::CombineAs::UNION) {
-                *why = "the extrusion \"" + g->name + "\" is not a plain union with the sketch before it";
+               (g->meshCombine != Group::CombineAs::UNION && g->meshCombine != Group::CombineAs::DIFFERENCE)) {
+                *why = "the extrusion \"" + g->name + "\" is not a plain union or cut with the sketch before it";
                 return false;
             }
             BodyInfo &b = out->back();
@@ -1048,6 +1061,7 @@ bool FindBodies(std::vector<BodyInfo> *out, std::string *why) {
                 return false;
             }
             b.extrude = g->h; b.haveExtrude = true;
+            b.cut = g->meshCombine == Group::CombineAs::DIFFERENCE;
         } else {
             *why = "the document contains a group (\"" + g->name + "\") that this assistant did not make";
             return false;
@@ -1056,10 +1070,398 @@ bool FindBodies(std::vector<BodyInfo> *out, std::string *why) {
     return true;
 }
 
+//-----------------------------------------------------------------------------
+// Parameters, expressions and repeat patterns: expanded into plain bodies before building
+//-----------------------------------------------------------------------------
+std::string Num9(double v);
+static Json JNum(double v) { Json j; j.t = Json::NUM; j.n = v; return j; }
+static Json JStr(const std::string &v) { Json j; j.t = Json::STR; j.s = v; return j; }
+
+static std::string JsonDump(const Json &j) {
+    switch(j.t) {
+        case Json::NUL:  return "null";
+        case Json::BOOL: return j.b ? "true" : "false";
+        case Json::NUM:  return Num9(j.n);
+        case Json::STR:  return JsonEscape(j.s);
+        case Json::ARR: {
+            std::string r = "[";
+            for(size_t i = 0; i < j.a.size(); i++) r += (i ? "," : "") + JsonDump(j.a[i]);
+            return r + "]";
+        }
+        case Json::OBJ: {
+            std::string r = "{";
+            for(size_t i = 0; i < j.keys.size(); i++)
+                r += (i ? "," : "") + JsonEscape(j.keys[i]) + ":" + JsonDump(j.vals[i]);
+            return r + "}";
+        }
+    }
+    return "null";
+}
+
+static void JSet(Json *o, const std::string &k, const Json &v) {
+    for(size_t i = 0; i < o->keys.size(); i++) if(o->keys[i] == k) { o->vals[i] = v; return; }
+    o->keys.push_back(k); o->vals.push_back(v);
+}
+
+// + - * / ( ) numbers, parameter names and the constant pi.
+class ExprEval {
+public:
+    ExprEval(const std::map<std::string, double> &v) : vars(v) {}
+    bool Eval(const std::string &text, double *out, std::string *err) {
+        p = text.c_str(); e.clear();
+        double v = Sum();
+        Ws();
+        if(e.empty() && *p) e = std::string("unexpected '") + *p + "'";
+        if(!e.empty()) { *err = "bad expression \"" + text + "\": " + e; return false; }
+        if(!std::isfinite(v)) { *err = "expression \"" + text + "\" is not a finite number"; return false; }
+        *out = v;
+        return true;
+    }
+private:
+    const std::map<std::string, double> &vars;
+    const char *p = nullptr;
+    std::string e;
+    void Ws() { while(*p == ' ' || *p == '\t') p++; }
+    double Sum() {
+        double v = Prod();
+        for(;;) {
+            Ws();
+            if(*p == '+') { p++; v += Prod(); }
+            else if(*p == '-') { p++; v -= Prod(); }
+            else return v;
+        }
+    }
+    double Prod() {
+        double v = Unary();
+        for(;;) {
+            Ws();
+            if(*p == '*') { p++; v *= Unary(); }
+            else if(*p == '/') {
+                p++; double d = Unary();
+                if(d == 0 && e.empty()) e = "division by zero";
+                v = d == 0 ? 0 : v / d;
+            } else return v;
+        }
+    }
+    double Unary() {
+        Ws();
+        if(*p == '-') { p++; return -Unary(); }
+        if(*p == '+') { p++; return Unary(); }
+        if(*p == '(') {
+            p++; double v = Sum(); Ws();
+            if(*p != ')') { if(e.empty()) e = "missing ')'"; return 0; }
+            p++; return v;
+        }
+        if(isdigit((unsigned char)*p) || *p == '.') {
+            char *endp = nullptr; double v = strtod(p, &endp);
+            if(endp == p) { if(e.empty()) e = "bad number"; return 0; }
+            p = endp; return v;
+        }
+        if(isalpha((unsigned char)*p) || *p == '_') {
+            std::string n;
+            while(isalnum((unsigned char)*p) || *p == '_') n += *p++;
+            if(n == "pi") return 3.14159265358979323846;
+            auto it = vars.find(n);
+            if(it == vars.end()) { if(e.empty()) e = "unknown name '" + n + "'"; return 0; }
+            return it->second;
+        }
+        if(e.empty()) e = *p ? std::string("unexpected '") + *p + "'" : std::string("unexpected end");
+        return 0;
+    }
+};
+
+static bool NumericKey(const std::string &k) {
+    static const char *keys[] = {"value", "r", "depth", "offset", "x", "y", "count", "p1", "p2", "p3", "p4",
+                                 "center", "at"};
+    for(const char *c : keys) if(k == c) return true;
+    return false;
+}
+
+// Replaces strings in numeric places by their value.
+static bool EvalNumbers(Json *j, const std::string &key, bool inNumeric, ExprEval &ev,
+                        const std::string &path, std::string *err) {
+    if(j->t == Json::STR && inNumeric) {
+        double v; std::string e;
+        if(!ev.Eval(j->s, &v, &e)) { *err = path + ": " + e; return false; }
+        *j = JNum(v);
+    } else if(j->t == Json::ARR) {
+        for(size_t i = 0; i < j->a.size(); i++)
+            if(!EvalNumbers(&j->a[i], key, inNumeric, ev, path + "[" + std::to_string(i) + "]", err)) return false;
+    } else if(j->t == Json::OBJ) {
+        for(size_t i = 0; i < j->keys.size(); i++) {
+            const std::string &k = j->keys[i];
+            if(k == "params" || k == "id" || k == "name" || k == "type" || k == "plane" || k == "a" || k == "b" ||
+               k == "mode") continue;
+            if(!EvalNumbers(&j->vals[i], k, NumericKey(k), ev, path + "." + k, err)) return false;
+        }
+    }
+    return true;
+}
+
+static bool IsOriginRef(const Json *v) { return v && v->t == Json::STR && v->s == "ORIGIN"; }
+
+// Copy i of a repeated body: everything shifted by (dx, dy) in the sketch plane.
+static bool ShiftBody(Json *b, double dx, double dy, std::string *err) {
+    Json *ents = nullptr, *cons = nullptr;
+    for(size_t i = 0; i < b->keys.size(); i++) {
+        if(b->keys[i] == "entities") ents = &b->vals[i];
+        if(b->keys[i] == "constraints") cons = &b->vals[i];
+    }
+    if(dx == 0 && dy == 0) return true;
+    if(ents && ents->t == Json::ARR) {
+        for(Json &e : ents->a) {
+            for(size_t i = 0; i < e.keys.size(); i++) {
+                const std::string &k = e.keys[i];
+                if((k == "p1" || k == "p2" || k == "p3" || k == "p4" || k == "center") && e.vals[i].t == Json::ARR &&
+                   e.vals[i].a.size() == 2) {
+                    e.vals[i].a[0].n += dx; e.vals[i].a[1].n += dy;
+                }
+            }
+        }
+    }
+    if(cons && cons->t == Json::ARR) {
+        std::vector<Json> out;
+        for(Json &c : cons->a) {
+            const Json *t = c.Get("type"), *a = c.Get("a"), *bb = c.Get("b");
+            std::string type = t && t->t == Json::STR ? t->s : "";
+            if(type == "fix") { *err = "\"repeat\" cannot be combined with \"fix\" constraints (use distance_x / distance_y)"; return false; }
+            bool aO = IsOriginRef(a), bO = IsOriginRef(bb);
+            if((type == "distance_x" || type == "distance_y") && (aO != bO)) {
+                double d = type == "distance_x" ? dx : dy;
+                const Json *v = c.Get("value");
+                if(v && v->t == Json::NUM) JSet(&c, "value", JNum(v->n + (aO ? d : -d)));
+                out.push_back(c);
+            } else if(type == "coincident" && (aO != bO)) {
+                // a point pinned to the plane origin becomes a distance from it
+                const Json *pt = aO ? bb : a;
+                if(!pt || pt->t != Json::STR || pt->s.find('.') == std::string::npos) { out.push_back(c); continue; }
+                for(int ax = 0; ax < 2; ax++) {
+                    Json d; d.t = Json::OBJ;
+                    JSet(&d, "type", JStr(ax == 0 ? "distance_x" : "distance_y"));
+                    JSet(&d, "a", JStr("ORIGIN")); JSet(&d, "b", *pt);
+                    JSet(&d, "value", JNum(ax == 0 ? dx : dy));
+                    out.push_back(d);
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        cons->a = out;
+    }
+    return true;
+}
+
+static const size_t MAX_BODIES = 48;
+
+static bool ExpandModel(const Json &root, Json *out, std::string *err) {
+    *out = root;
+    if(out->t != Json::OBJ) return true;
+    // parameters, evaluated in order; they may refer to earlier ones
+    std::map<std::string, double> vars;
+    ExprEval ev(vars);
+    if(const Json *ps = out->Get("params")) {
+        if(ps->t != Json::OBJ) { *err = "\"params\" must be an object of name: number or expression."; return false; }
+        for(size_t i = 0; i < ps->keys.size(); i++) {
+            const std::string &n = ps->keys[i];
+            bool okName = !n.empty() && (isalpha((unsigned char)n[0]) || n[0] == '_');
+            for(char c : n) if(!isalnum((unsigned char)c) && c != '_') okName = false;
+            if(!okName || n == "pi" || n == "ORIGIN") { *err = "bad parameter name \"" + n + "\"."; return false; }
+            double v;
+            if(ps->vals[i].t == Json::NUM) v = ps->vals[i].n;
+            else if(ps->vals[i].t == Json::STR) { std::string e; if(!ev.Eval(ps->vals[i].s, &v, &e)) { *err = "params." + n + ": " + e; return false; } }
+            else { *err = "params." + n + " must be a number or an expression."; return false; }
+            vars[n] = v;
+        }
+    }
+    if(!EvalNumbers(out, "", false, ev, "", err)) { if(!err->empty() && (*err)[0] == '.') err->erase(0, 1); return false; }
+    // drop the parameters from the model
+    for(size_t i = 0; i < out->keys.size(); i++)
+        if(out->keys[i] == "params") { out->keys.erase(out->keys.begin() + i); out->vals.erase(out->vals.begin() + i); break; }
+
+    // repeat patterns
+    auto expandBody = [&](const Json &b, std::vector<Json> *dst, const std::string &where) -> bool {
+        const Json *rp = b.Get("repeat");
+        if(!rp) { dst->push_back(b); return true; }
+        if(rp->t != Json::OBJ) { *err = where + ".repeat must be an object {count, x, y, offset}."; return false; }
+        const Json *c = rp->Get("count");
+        if(!c || !c->IsNum() || c->n < 1 || c->n > (double)MAX_BODIES || c->n != std::floor(c->n)) {
+            *err = where + ".repeat.count must be a whole number from 1 to " + std::to_string(MAX_BODIES) + ".";
+            return false;
+        }
+        double sx = 0, sy = 0, so = 0;
+        for(auto kv : {std::make_pair("x", &sx), std::make_pair("y", &sy), std::make_pair("offset", &so)}) {
+            const Json *v = rp->Get(kv.first);
+            if(v) { if(!v->IsNum()) { *err = where + ".repeat." + kv.first + " must be a number."; return false; } *kv.second = v->n; }
+        }
+        for(int i = 0; i < (int)c->n; i++) {
+            Json copy = b;
+            for(size_t k = 0; k < copy.keys.size(); k++)
+                if(copy.keys[k] == "repeat") { copy.keys.erase(copy.keys.begin() + k); copy.vals.erase(copy.vals.begin() + k); break; }
+            std::string e;
+            if(!ShiftBody(&copy, i * sx, i * sy, &e)) { *err = where + ": " + e; return false; }
+            if(so != 0) {
+                const Json *o = copy.Get("offset");
+                JSet(&copy, "offset", JNum((o && o->IsNum() ? o->n : 0) + i * so));
+            }
+            dst->push_back(copy);
+        }
+        return true;
+    };
+    if(const Json *bj = out->Get("bodies")) {
+        if(bj->t == Json::ARR) {
+            std::vector<Json> list;
+            for(size_t i = 0; i < bj->a.size(); i++) {
+                if(bj->a[i].t != Json::OBJ) { list.push_back(bj->a[i]); continue; }
+                if(!expandBody(bj->a[i], &list, "bodies[" + std::to_string(i) + "]")) return false;
+                if(list.size() > MAX_BODIES) { *err = "the part has more than " + std::to_string(MAX_BODIES) + " bodies."; return false; }
+            }
+            Json arr; arr.t = Json::ARR; arr.a = list;
+            JSet(out, "bodies", arr);
+        }
+    } else if(out->Get("repeat")) {
+        std::vector<Json> list;
+        if(!expandBody(*out, &list, "")) return false;
+        if(list.size() > 1) {
+            Json arr; arr.t = Json::ARR; arr.a = list;
+            Json o; o.t = Json::OBJ; JSet(&o, "bodies", arr);
+            *out = o;
+        } else {
+            *out = list[0];
+        }
+    }
+    return true;
+}
+
+//-----------------------------------------------------------------------------
+// Patch answers: {"patch":[{"op":"add_body"|"replace_body"|"remove_body"|"set", ...}]}
+// applied to the part as it is now, so a model with a small context window need not
+// write the whole part again.
+//-----------------------------------------------------------------------------
+static bool SplitPath(const std::string &path, std::vector<std::string> *keys, std::vector<int> *idx) {
+    size_t i = 0;
+    while(i < path.size()) {
+        std::string k; int ix = -1;
+        while(i < path.size() && path[i] != '.' && path[i] != '[') k += path[i++];
+        if(i < path.size() && path[i] == '[') {
+            size_t e = path.find(']', i);
+            if(e == std::string::npos || e == i + 1) return false;
+            for(size_t q = i + 1; q < e; q++) if(!isdigit((unsigned char)path[q])) return false;
+            ix = atoi(path.substr(i + 1, e - i - 1).c_str());
+            i = e + 1;
+        }
+        if(i < path.size() && path[i] == '.') i++;
+        else if(i < path.size()) return false;
+        if(k.empty()) return false;
+        keys->push_back(k); idx->push_back(ix);
+    }
+    return !keys->empty();
+}
+
+static bool PatchSet(Json *body, const std::string &path, const Json &val, std::string *err) {
+    std::vector<std::string> keys; std::vector<int> idx;
+    if(!SplitPath(path, &keys, &idx)) { *err = "bad path \"" + path + "\" (use e.g. extrude.depth or constraints[2].value)"; return false; }
+    Json *cur = body;
+    for(size_t i = 0; i < keys.size(); i++) {
+        if(cur->t != Json::OBJ) { *err = "path \"" + path + "\": \"" + keys[i] + "\" is not inside an object"; return false; }
+        bool last = i + 1 == keys.size() && idx[i] < 0;
+        Json *next = nullptr;
+        for(size_t k = 0; k < cur->keys.size(); k++) if(cur->keys[k] == keys[i]) next = &cur->vals[k];
+        if(last) { JSet(cur, keys[i], val); return true; }
+        if(!next) { *err = "path \"" + path + "\": there is no \"" + keys[i] + "\""; return false; }
+        if(idx[i] >= 0) {
+            if(next->t != Json::ARR || idx[i] >= (int)next->a.size()) {
+                *err = "path \"" + path + "\": \"" + keys[i] + "\" has no item " + std::to_string(idx[i]);
+                return false;
+            }
+            next = &next->a[idx[i]];
+            if(i + 1 == keys.size()) { *next = val; return true; }
+        }
+        cur = next;
+    }
+    return true;
+}
+
+static bool ApplyPatch(const Json &root, std::vector<Json> *bodies, std::string *err) {
+    const Json *ops = root.Get("patch");
+    if(!ops || ops->t != Json::ARR || ops->a.empty()) { *err = "\"patch\" must be a non-empty array of operations."; return false; }
+    for(size_t n = 0; n < ops->a.size(); n++) {
+        const Json &op = ops->a[n];
+        std::string w = "patch[" + std::to_string(n) + "]: ";
+        const Json *o = op.Get("op");
+        if(op.t != Json::OBJ || !o || o->t != Json::STR) { *err = w + "needs an \"op\"."; return false; }
+        const std::string &name = o->s;
+        auto index = [&](int *out, int limit) -> bool {
+            const Json *ix = op.Get("index");
+            if(!ix || !ix->IsNum() || ix->n != std::floor(ix->n) || ix->n < 0 || ix->n >= limit) {
+                *err = w + "\"index\" must be a body number from 0 to " + std::to_string(limit - 1) +
+                       " (the part has " + std::to_string(bodies->size()) + " bodies).";
+                return false;
+            }
+            *out = (int)ix->n; return true;
+        };
+        int i = 0;
+        if(name == "add_body") {
+            const Json *b = op.Get("body");
+            if(!b || b->t != Json::OBJ) { *err = w + "add_body needs a \"body\" object."; return false; }
+            int at = (int)bodies->size();
+            if(op.Get("index") && !index(&at, (int)bodies->size() + 1)) return false;
+            bodies->insert(bodies->begin() + at, *b);
+        } else if(name == "replace_body") {
+            const Json *b = op.Get("body");
+            if(!b || b->t != Json::OBJ) { *err = w + "replace_body needs a \"body\" object."; return false; }
+            if(!index(&i, (int)bodies->size())) return false;
+            (*bodies)[i] = *b;
+        } else if(name == "remove_body") {
+            if(!index(&i, (int)bodies->size())) return false;
+            bodies->erase(bodies->begin() + i);
+        } else if(name == "set") {
+            const Json *p = op.Get("path"), *v = op.Get("value");
+            if(!p || p->t != Json::STR || !v) { *err = w + "set needs \"index\", \"path\" and \"value\"."; return false; }
+            if(!index(&i, (int)bodies->size())) return false;
+            std::string e;
+            if(!PatchSet(&(*bodies)[i], p->s, *v, &e)) { *err = w + e; return false; }
+        } else {
+            *err = w + "unknown op \"" + name + "\" (use add_body, replace_body, remove_body or set).";
+            return false;
+        }
+        if(bodies->size() > MAX_BODIES) { *err = w + "the part would have more than " + std::to_string(MAX_BODIES) + " bodies."; return false; }
+    }
+    if(bodies->empty()) { *err = "the patch removes every body."; return false; }
+    return true;
+}
+
+// Current part as a list of bodies (empty for a blank document).
+static bool CurrentBodies(std::vector<Json> *bodies, std::string *err) {
+    std::string cur, why;
+    if(!AiExportSketch(&cur, &why)) { *err = why; return false; }
+    if(cur.empty()) return true;
+    Json j; std::string pe;
+    if(!JsonParser(cur).Parse(&j, &pe)) { *err = "internal: cannot read the current part: " + pe; return false; }
+    if(const Json *b = j.Get("bodies")) bodies->assign(b->a.begin(), b->a.end());
+    else bodies->push_back(j);
+    return true;
+}
+
 Status Builder::Build(const Json &root, bool inPlace) {
+    Json expanded;
+    if(root.t == Json::OBJ && root.Get("patch")) {
+        if(!inPlace) { report = "A \"patch\" changes an existing part; there is none, so answer with the complete part instead."; return Status::HARD; }
+        for(size_t k = 0; k < root.keys.size(); k++)
+            if(root.keys[k] != "patch" && root.keys[k] != "params") {
+                report = "A patch answer may only contain \"patch\" (and \"params\"), not \"" + root.keys[k] + "\".";
+                return Status::HARD;
+            }
+        std::vector<Json> bodies;
+        if(!CurrentBodies(&bodies, &report) || !ApplyPatch(root, &bodies, &report)) return Status::HARD;
+        Json model; model.t = Json::OBJ;
+        if(const Json *ps = root.Get("params")) JSet(&model, "params", *ps);
+        Json arr; arr.t = Json::ARR; arr.a = bodies;
+        JSet(&model, "bodies", arr);
+        if(!ExpandModel(model, &expanded, &report)) return Status::HARD;
+    } else if(!ExpandModel(root, &expanded, &report)) return Status::HARD;
     bool canUndo = inPlace && SS.GW.undoMenuItem;   // false in the command line tool
     if(canUndo) SS.UndoRemember();
-    Status st = BuildImpl(root, inPlace);
+    Status st = BuildImpl(expanded, inPlace);
     if(st == Status::HARD && canUndo) {
         // Put the document back the way it was, without leaving a redo entry behind.
         SS.UndoUndo();
@@ -1196,7 +1598,7 @@ Status Builder::BuildBody(const Json &body, int bi, bool multi, bool useTarget,
     std::string summary = "sketch ok";
     const Json *ex = body.Get("extrude");
     double depth = 0;
-    bool symmetric = false;
+    bool symmetric = false, cut = false;
     if(ex) {
         if(ex->t != Json::OBJ || !Num(ex->Get("depth"), &depth, 1e-6, MAX_COORD)) {
             *msg = "\"extrude\" needs {\"depth\": number > 0}.";
@@ -1204,6 +1606,52 @@ Status Builder::BuildBody(const Json &body, int bi, bool multi, bool useTarget,
         }
         const Json *sym = ex->Get("symmetric");
         symmetric = sym && sym->t == Json::BOOL && sym->b;
+        if(const Json *md = ex->Get("mode")) {
+            if(md->t == Json::STR && md->s == "cut") cut = true;
+            else if(!(md->t == Json::STR && md->s == "add")) {
+                *msg = "\"extrude.mode\" must be \"add\" or \"cut\".";
+                return Status::HARD;
+            }
+        }
+        if(cut && (bi == 0 || !multi)) {
+            *msg = "A \"cut\" removes material from the bodies before it, so it cannot be the first body. "
+                   "Put the body to cut from first and the cut after it.";
+            return Status::HARD;
+        }
+    }
+    if(cut && ex) {
+        // Cylinders that start or end exactly in a face of the part make SolveSpace's boolean
+        // code abort. Refuse that here so the model can shift the cut instead.
+        Group *prev = nullptr;
+        for(hGroup hg : SK.groupOrder) {
+            Group *gi = SK.GetGroup(hg);
+            if(gi->h == sketchGroup) break;
+            if(gi->type == Group::Type::EXTRUDE) prev = gi;
+        }
+        if(prev) {
+            double c[3] = {0, 0, 0};
+            double lo = symmetric ? planeOffset - depth / 2 : planeOffset;
+            double hi = symmetric ? planeOffset + depth / 2 : planeOffset + depth;
+            (void)c;
+            SMesh pm = {};
+            prev->runningShell.TriangulateInto(&pm);
+            for(const STriangle &tr : pm.l) {
+                double a[3][3] = {{tr.a.x, tr.a.y, tr.a.z}, {tr.b.x, tr.b.y, tr.b.z}, {tr.c.x, tr.c.y, tr.c.z}};
+                int ax = axis == 0 ? 2 : axis == 1 ? 1 : 0;
+                if(std::fabs(a[0][ax] - a[1][ax]) < 1e-6 && std::fabs(a[0][ax] - a[2][ax]) < 1e-6) {
+                    double pl = a[0][ax];
+                    if(std::fabs(pl - lo) < 1e-6 || std::fabs(pl - hi) < 1e-6) {
+                        pm.Clear();
+                        *msg = "The cut starts or ends exactly in a face of the part (at " + Num9(pl) +
+                               " along its axis), which SolveSpace cannot compute. Start the cut "
+                               "outside the part and let it reach past the far side (or end "
+                               "inside it), e.g. offset 1 mm lower and 2 mm deeper.";
+                        return Status::HARD;
+                    }
+                }
+            }
+            pm.Clear();
+        }
     }
     if(ex || targetHasExtrude) {
         hGroup eg;
@@ -1216,8 +1664,11 @@ Status Builder::BuildBody(const Json &body, int bi, bool multi, bool useTarget,
         }
         if(targetHasExtrude) {
             eg = targetExtrude;
-            if(ex) SK.GetGroup(eg)->subtype = symmetric ? Group::Subtype::TWO_SIDED
-                                                        : Group::Subtype::ONE_SIDED;
+            if(ex) {
+                SK.GetGroup(eg)->subtype = symmetric ? Group::Subtype::TWO_SIDED
+                                                     : Group::Subtype::ONE_SIDED;
+                SK.GetGroup(eg)->meshCombine = cut ? Group::CombineAs::DIFFERENCE : Group::CombineAs::UNION;
+            }
         } else {
             Group g = {};
             g.visible = true;
@@ -1227,7 +1678,8 @@ Status Builder::BuildBody(const Json &body, int bi, bool multi, bool useTarget,
             g.opA     = sketchGroup;
             g.predef.entityB = SK.GetGroup(sketchGroup)->activeWorkplane;
             g.subtype = symmetric ? Group::Subtype::TWO_SIDED : Group::Subtype::ONE_SIDED;
-            g.name    = C_("group-name", "extrude");
+            g.name    = C_("group-name", cut ? "cut" : "extrude");
+            g.meshCombine = cut ? Group::CombineAs::DIFFERENCE : Group::CombineAs::UNION;
 
             bool afterActive = false;
             for(hGroup hg : SK.groupOrder) {
@@ -1289,8 +1741,8 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
     const Json *bj = root.Get("bodies");
     bool multi = false;
     if(bj) {
-        if(bj->t != Json::ARR || bj->a.empty() || bj->a.size() > 16) {
-            report = "\"bodies\" must be an array of 1 to 16 objects.";
+        if(bj->t != Json::ARR || bj->a.empty() || bj->a.size() > MAX_BODIES) {
+            report = "\"bodies\" must be an array of 1 to " + std::to_string(MAX_BODIES) + " objects.";
             return Status::HARD;
         }
         for(const Json &b : bj->a) {
@@ -1623,6 +2075,7 @@ bool Exporter::ExportBody(const BodyInfo &t, std::string *out) {
         double depth = eg->ExtrusionGetVector().Magnitude() * 2;
         j += ",\"extrude\":{\"depth\":" + Num9(depth);
         if(eg->subtype == Group::Subtype::TWO_SIDED) j += ",\"symmetric\":true";
+        if(eg->meshCombine == Group::CombineAs::DIFFERENCE) j += ",\"mode\":\"cut\"";
         j += "}";
     }
     *out = j + "}";
@@ -1931,6 +2384,17 @@ bool AiCommand(const std::vector<std::string> &args) {
         else if(a == "--context") opt.contextTokens = std::max(0, atoi(need(i).c_str()));
         else if(a == "--prompt-profile") opt.profile = need(i);
         else if(a == "--editor-state") opt.editorState = need(i);
+        else if(a == "--outline") {
+            opt.outline = need(i);
+            if(opt.outline != "auto" && opt.outline != "on" && opt.outline != "off") { fprintf(stderr, "--outline: auto, on or off.\n"); return false; }
+        }
+        else if(a == "--detail") {
+            std::string v = need(i); size_t p = 0;
+            while(p < v.size()) {
+                size_t q = v.find(',', p); if(q == std::string::npos) q = v.size();
+                opt.detail.push_back(atoi(v.substr(p, q - p).c_str())); p = q + 1;
+            }
+        }
         else if(a == "--max-parallel") opt.maxParallel = std::max(0, atoi(need(i).c_str()));
         else if(a == "--retry-delay") opt.retryDelayMs = std::max(1, atoi(need(i).c_str()));
         else if(a == "--edit") editFile = need(i);
@@ -1980,6 +2444,91 @@ static std::string UserTurn(const std::string &description, const std::string &c
            (editorState.empty() ? std::string() : "\neditor_state: " + editorState);
 }
 
+//-----------------------------------------------------------------------------
+// Outline of a large part (replaces the full JSON in the request)
+//-----------------------------------------------------------------------------
+static std::string BuildOutline(const std::string &currentJson, const AiOptions &opt) {
+    Json j; std::string pe;
+    if(!JsonParser(currentJson).Parse(&j, &pe) || j.t != Json::OBJ) return "";
+    std::vector<const Json *> bodies;
+    if(const Json *b = j.Get("bodies")) for(const Json &x : b->a) bodies.push_back(&x);
+    else bodies.push_back(&j);
+    // bodies that the selection points into, plus the ones asked for
+    std::set<int> detail(opt.detail.begin(), opt.detail.end());
+    Json st; std::string e2;
+    if(!opt.editorState.empty() && JsonParser(opt.editorState).Parse(&st, &e2)) {
+        if(const Json *sel = st.Get("selected")) {
+            for(const Json &id : sel->a) {
+                std::string want = id.s.substr(0, id.s.find('.'));
+                for(size_t i = 0; i < bodies.size(); i++) {
+                    const Json *es = bodies[i]->Get("entities");
+                    if(es) for(const Json &en : es->a) {
+                        const Json *eid = en.Get("id");
+                        if(eid && eid->s == want) detail.insert((int)i);
+                    }
+                }
+            }
+        }
+    }
+    std::string out = "{\"outline\":true,\"bodies\":[";
+    for(size_t i = 0; i < bodies.size(); i++) {
+        const Json &b = *bodies[i];
+        const Json *pl = b.Get("plane"), *of = b.Get("offset"), *ex = b.Get("extrude"), *es = b.Get("entities"),
+                   *cs = b.Get("constraints");
+        std::string plane = pl && pl->t == Json::STR ? pl->s : "XY";
+        double off = of && of->IsNum() ? of->n : 0;
+        int nl = 0, nc = 0, na = 0, nr = 0;
+        double lo[2] = {1e30, 1e30}, hi[2] = {-1e30, -1e30};
+        auto pt = [&](const Json *p, double r) {
+            if(!p || p->t != Json::ARR || p->a.size() != 2) return;
+            for(int k = 0; k < 2; k++) { lo[k] = std::min(lo[k], p->a[k].n - r); hi[k] = std::max(hi[k], p->a[k].n + r); }
+        };
+        if(es) for(const Json &en : es->a) {
+            const Json *t = en.Get("type"); std::string ty = t ? t->s : "";
+            if(ty == "line") { nl++; pt(en.Get("p1"), 0); pt(en.Get("p2"), 0); }
+            else if(ty == "circle") { nc++; const Json *r = en.Get("r"); pt(en.Get("center"), r && r->IsNum() ? r->n : 0); }
+            else if(ty == "arc") { na++; pt(en.Get("p1"), 0); pt(en.Get("p2"), 0); }
+            else if(ty == "rectangle") { nr++; pt(en.Get("p1"), 0); pt(en.Get("p2"), 0); }
+        }
+        std::string o = "{\"i\":" + std::to_string(i) + ",\"plane\":\"" + plane + "\"";
+        if(off != 0) o += ",\"offset\":" + Num9(off);
+        double depth = 0; bool sym = false, cut = false;
+        if(ex && ex->t == Json::OBJ) {
+            const Json *d = ex->Get("depth"), *sy = ex->Get("symmetric"), *md = ex->Get("mode");
+            if(d && d->IsNum()) depth = d->n;
+            sym = sy && sy->b; cut = md && md->s == "cut";
+            o += ",\"extrude\":{\"depth\":" + Num9(depth) + (sym ? ",\"symmetric\":true" : "") + (cut ? ",\"mode\":\"cut\"" : "") + "}";
+        }
+        std::string cnt;
+        auto add = [&](int n, const char *nm) { if(n) cnt += (cnt.empty() ? "" : ", ") + std::to_string(n) + " " + nm; };
+        add(nl, "lines"); add(nr, "rectangles"); add(nc, "circles"); add(na, "arcs");
+        o += ",\"entities\":\"" + cnt + "\",\"constraints\":" + std::to_string(cs ? cs->a.size() : 0);
+        if(lo[0] < 1e29) {
+            // world box: XY -> (x, y, off..off+d); XZ -> (x, off..off+d, y); YZ -> (off..off+d, x, y)
+            double a0 = sym ? off - depth / 2 : off, a1 = sym ? off + depth / 2 : off + depth;
+            double w0[3], w1[3];
+            if(plane == "XZ") { w0[0] = lo[0]; w1[0] = hi[0]; w0[1] = a0; w1[1] = a1; w0[2] = lo[1]; w1[2] = hi[1]; }
+            else if(plane == "YZ") { w0[0] = a0; w1[0] = a1; w0[1] = lo[0]; w1[1] = hi[0]; w0[2] = lo[1]; w1[2] = hi[1]; }
+            else { w0[0] = lo[0]; w1[0] = hi[0]; w0[1] = lo[1]; w1[1] = hi[1]; w0[2] = a0; w1[2] = a1; }
+            o += ",\"box\":[[" + Num9(w0[0]) + "," + Num9(w0[1]) + "," + Num9(w0[2]) + "],[" + Num9(w1[0]) + "," +
+                 Num9(w1[1]) + "," + Num9(w1[2]) + "]]";
+        }
+        out += (i ? "," : "") + o + "}";
+    }
+    out += "]";
+    if(!detail.empty()) {
+        out += ",\"detail\":[";
+        bool first = true;
+        for(int i : detail) {
+            if(i < 0 || i >= (int)bodies.size()) continue;
+            out += (first ? "" : ",") + std::string("{\"i\":") + std::to_string(i) + ",\"body\":" + JsonDump(*bodies[i]) + "}";
+            first = false;
+        }
+        out += "]";
+    }
+    return out + "}";
+}
+
 int AiEstimateTokens(const std::string &text) { return (int)(text.size() / 2.8) + 1; }
 
 bool AiLooksLikeContextOverflow(const std::string &err) { return LooksLikeContextOverflow(err); }
@@ -2018,6 +2567,16 @@ static int OutputReserve(const AiOptions &opt, const std::string &currentSketch)
 bool AiPlanMessages(const AiOptions &opt, const std::string &description,
                     const std::string &currentSketch, const AiPrompt *prompt, AiPlan *out,
                     std::string *err) {
+    std::string sketchSent = currentSketch;
+    bool outlined = false;
+    if(!currentSketch.empty() && opt.outline != "off") {
+        bool want = opt.outline == "on" ||
+                    (opt.contextTokens > 0 && AiEstimateTokens(currentSketch) > opt.contextTokens * 3 / 10);
+        if(want) {
+            std::string o = BuildOutline(currentSketch, opt);
+            if(!o.empty()) { sketchSent = o; outlined = true; }
+        }
+    }
     struct Cand { const char *name; std::string system; };
     std::vector<Cand> cands;
     if(prompt && !prompt->system.empty()) {
@@ -2026,9 +2585,9 @@ bool AiPlanMessages(const AiOptions &opt, const std::string &description,
         if(opt.profile != "compact") cands.push_back({"full", SYSTEM_PROMPT});
         if(opt.profile != "full")    cands.push_back({"compact", SYSTEM_PROMPT_COMPACT});
     }
-    int ctx = opt.contextTokens, reserve = OutputReserve(opt, currentSketch), needed = 0;
+    int ctx = opt.contextTokens, reserve = OutputReserve(opt, outlined ? std::string() : currentSketch), needed = 0;
     for(const Cand &c : cands) {
-        std::vector<AiChatMessage> m = BuildMessages(c.system, prompt, description, currentSketch, opt.editorState);
+        std::vector<AiChatMessage> m = BuildMessages(c.system, prompt, description, sketchSent, opt.editorState);
         int tok = MessageTokens(m);
         needed = std::max(needed, tok + reserve);
         if(ctx <= 0 || tok + reserve <= ctx) {
@@ -2036,8 +2595,8 @@ bool AiPlanMessages(const AiOptions &opt, const std::string &description,
             out->profile = c.name;
             out->promptTokens = tok;
             out->outputTokens = reserve;
-            out->note = ssprintf("prompt '%s': about %d tokens, up to %d for the answer (context %d)",
-                                 c.name, tok, reserve, ctx);
+            out->note = ssprintf("prompt '%s': about %d tokens, up to %d for the answer (context %d)%s",
+                                 c.name, tok, reserve, ctx, outlined ? ", outline of the part sent" : "");
             return true;
         }
     }
@@ -2045,7 +2604,7 @@ bool AiPlanMessages(const AiOptions &opt, const std::string &description,
     int smallest = 1 << 30;
     for(const Cand &c : cands)
         smallest = std::min(smallest, MessageTokens(BuildMessages(c.system, prompt, description,
-                                                                  currentSketch, opt.editorState)) + reserve);
+                                                                  sketchSent, opt.editorState)) + reserve);
     *err = ssprintf("The request needs about %d tokens (prompt, %s and room for the answer) but the "
                     "context window is %d. Use a model/setting with a larger context (--context), "
                     "a shorter description%s.", smallest,
@@ -2065,7 +2624,7 @@ void AiAddCorrection(std::vector<AiChatMessage> *msgs, size_t keep, const std::s
     bool echo = opt.contextTokens <= 0 || AiEstimateTokens(reply) < room;
     msgs->push_back({"assistant", echo ? reply : std::string("(previous answer omitted, it was too long)")});
     msgs->push_back({"user", "The previous answer was rejected:\n" + rep +
-                             "\nReturn the full corrected JSON object only."});
+                             "\nReturn the corrected JSON answer only."});
 }
 
 bool AiLoadPrompt(const std::string &path, AiPrompt *out, std::string *err) {
