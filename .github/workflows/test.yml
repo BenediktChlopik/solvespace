@@ -34,6 +34,7 @@ jobs:
       shell: bash
 
   test_macos:
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: macos-latest
     name: Test macOS
     steps:

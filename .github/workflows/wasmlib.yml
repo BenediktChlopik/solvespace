@@ -35,6 +35,7 @@ jobs:
     needs: [
       build-wasmlib,
     ]
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6

@@ -10,6 +10,7 @@ on:
 
 jobs:
   cancel_previous_runs:
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: ubuntu-latest
     name: Cancel Previous Runs
     permissions:
@@ -21,6 +22,7 @@ jobs:
 
   test_ubuntu:
     needs: [cancel_previous_runs]
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: ubuntu-latest
     name: Test Ubuntu
     steps:
@@ -32,6 +34,7 @@ jobs:
 
   test_windows:
     needs: [cancel_previous_runs]
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: windows-2022
     name: Test Windows
     steps:
@@ -45,6 +48,7 @@ jobs:
 
   test_macos:
     needs: [cancel_previous_runs]
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: macos-latest
     name: Test macOS
     steps:
@@ -57,6 +61,7 @@ jobs:
   build_release_windows_x86:
     needs: [test_ubuntu, test_windows, test_macos]
     name: Build Release Windows x86
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
@@ -75,6 +80,7 @@ jobs:
   build_release_windows_openmp_x86:
     needs: [test_ubuntu, test_windows, test_macos]
     name: Build Release Windows (OpenMP) x86
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
@@ -93,6 +99,7 @@ jobs:
   build_release_windows_x64:
     needs: [test_ubuntu, test_windows, test_macos]
     name: Build Release Windows x64
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
@@ -111,6 +118,7 @@ jobs:
   build_release_windows_openmp_x64:
     needs: [test_ubuntu, test_windows, test_macos]
     name: Build Release Windows (OpenMP) x64
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
@@ -129,6 +137,7 @@ jobs:
   build_release_macos:
     needs: [test_ubuntu, test_windows, test_macos]
     name: Build Release macOS
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: macos-latest
     steps:
     - uses: actions/checkout@v6
@@ -153,6 +162,7 @@ jobs:
   build_release_web:
     needs: [test_ubuntu, test_windows, test_macos]
     name: Build Release Web
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
@@ -213,7 +223,7 @@ jobs:
       - build_release_windows_x64
       - build_release_windows_openmp_x64
       - build_release_macos
-    if: "!cancelled() && github.event_name == 'release'"
+    if: "!cancelled() && github.event_name == 'release' && github.repository == 'solvespace/solvespace'"
     runs-on: ubuntu-latest
     steps:
     - name: Download All Workflow Artifacts

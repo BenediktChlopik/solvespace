@@ -39,6 +39,7 @@ jobs:
           path: dist/*.tar.gz
   python-wheel:
     name: ${{ matrix.os_short }} python ${{ matrix.architecture }} cp${{ matrix.python_version }}
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     strategy:
@@ -148,6 +149,7 @@ jobs:
       python-sdist,
       python-wheel,
     ]
+    if: github.repository == 'solvespace/solvespace'   # fork: no secrets, no macOS runner queue
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v8
