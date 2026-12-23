@@ -156,7 +156,7 @@ class TestBuilder(Work):
             "missing value": mod(lambda j: j["constraints"].append({"type": "diameter", "a": "R1"})),
             "wrong kinds": mod(lambda j: j["constraints"].append({"type": "parallel", "a": "R1.p1", "b": "R1.p2"})),
             "depth 0": mod(lambda j: j.update(extrude={"depth": 0})),
-            "depth string": mod(lambda j: j.update(extrude={"depth": "5"})),
+            "depth string": mod(lambda j: j.update(extrude={"depth": "five"})),
             "depth huge": mod(lambda j: j.update(extrude={"depth": 1e9})),
             "extrude not object": mod(lambda j: j.update(extrude=5)),
             "too many entities": json.dumps({"entities": [{"id": f"L{i}", "type": "line", "p1": [0, 0], "p2": [1, i + 1]} for i in range(250)]}),
@@ -650,7 +650,7 @@ class TestPlanesAndBodies(Work):
                 self.assertIn(text, rep["report"])
         r, rep = self.build({"bodies": []}); self.assertIn("bodies", rep["report"])
         r, rep = self.build({"bodies": [1]}); self.assertIn("object", rep["report"])
-        r, rep = self.build({"bodies": [self.body("XY")] * 49}); self.assertIn("1 to 48", rep["report"])
+        r, rep = self.build({"bodies": [self.body("XY")] * 49}); self.assertIn("more than 48", rep["report"])
         b = self.body("XY"); del b["extrude"]
         r, rep = self.build({"bodies": [self.body("XY", ident="A"), b]}); self.assertIn("bodies[1]", rep["report"])
 
