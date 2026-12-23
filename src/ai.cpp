@@ -2842,9 +2842,10 @@ bool AiPlanMessages(const AiOptions &opt, const std::string &description,
         cands.push_back({"custom", prompt->system});
     } else {
         if(opt.profile != "compact") {
-            bool small = opt.examples == "auto" && opt.contextTokens > 0 && opt.contextTokens <= 16384;
-            cands.push_back({"full", small ? SelectExamples(SYSTEM_PROMPT, description, !currentSketch.empty(), 2)
-                                           : std::string(SYSTEM_PROMPT)});
+            // All examples first; only when they do not fit, keep the ones that match the request.
+            cands.push_back({"full", std::string(SYSTEM_PROMPT)});
+            if(opt.examples == "auto" && opt.contextTokens > 0)
+                cands.push_back({"full", SelectExamples(SYSTEM_PROMPT, description, !currentSketch.empty(), 2)});
         }
         if(opt.profile != "full")    cands.push_back({"compact", SYSTEM_PROMPT_COMPACT});
     }

@@ -119,7 +119,7 @@ The model never has to write a whole big part in one answer:
   request never needs more context than one step. If step N fails, steps 1 to N-1 stay in the output file.
 * **Schema:** `--schema on` makes the server constrain the output to the JSON structure (keys, types,
   operation names). Servers that answer 400/422 are retried once without it.
-* **Examples:** with a context of 16k or less the built-in prompt keeps only the examples that match the request.
+* **Examples:** the built-in prompt keeps all examples as long as they fit; with less room only the ones that match the request.
 
 Not done: fillets and chamfers, revolve, tilted planes and sketches on faces (not possible with the
 current building blocks). The planner is not in the GUI yet.

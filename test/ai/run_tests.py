@@ -1121,14 +1121,14 @@ class TestSchemaAndExamples(Work):
 
     def test_examples_follow_the_request_on_small_contexts(self):
         sysmsg = lambda: self.srv.requests[0]["messages"][0]["content"]
-        self.srv = FakeLLM([PLATE]); self.llm(extra=["--context", "12000", "--prompt-profile", "full"], prompt="a plate with 4 holes")
+        self.srv = FakeLLM([PLATE]); self.llm(extra=["--context", "6500", "--prompt-profile", "full"], prompt="a plate with 4 holes")
         small = sysmsg()
         self.assertIn("EXAMPLE 1", small); self.assertNotIn("EXAMPLE 2", small)
-        self.srv = FakeLLM([PLATE]); self.llm(extra=["--context", "12000", "--prompt-profile", "full"], prompt="a table with four legs")
+        self.srv = FakeLLM([PLATE]); self.llm(extra=["--context", "6500", "--prompt-profile", "full"], prompt="a table with four legs")
         self.assertIn("EXAMPLE 4", sysmsg()); self.assertNotIn("EXAMPLE 2", sysmsg())
         self.assertLess(len(sysmsg()), len(small) + 3000)
-        self.srv = FakeLLM([PLATE]); self.llm(extra=["--context", "12000", "--prompt-profile", "full", "--examples", "all"], prompt="a plate")
-        for n in (1, 2, 3, 4): self.assertIn("EXAMPLE %d" % n, sysmsg())
+        self.srv = FakeLLM([PLATE]); self.llm(extra=["--context", "9000", "--prompt-profile", "full"], prompt="a plate")
+        for n in (1, 2, 3, 4): self.assertIn("EXAMPLE %d" % n, sysmsg())   # fits, so nothing is cut
         self.srv = FakeLLM([PLATE]); self.llm(extra=["--context", "60000", "--prompt-profile", "full"], prompt="a plate")
         self.assertIn("EXAMPLE 3", sysmsg())
 
