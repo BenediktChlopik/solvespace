@@ -123,8 +123,8 @@ The model never has to write a whole big part in one answer:
 * **Looking at the result (`--review n`):** after a build the model gets a "review:" block: the size
   and volume of the solid, separate pieces, and three text views (top, front, side; `#` = material,
   scale given, smaller on small contexts), so any model can "see" the part. With `--vision on` (model
-  must accept images) a rendered picture is sent as well: the isometric view in the CLI, the view you
-  have open in the GUI. The model answers `{"satisfied": true}` or a correction (full JSON or patch).
+  must accept images) a rendered picture is sent as well, always the isometric view (CLI and GUI;
+  the GUI renders it off-screen and leaves your own view alone). The model answers `{"satisfied": true}` or a correction (full JSON or patch).
   The loop ends when it is satisfied or after n rounds; a round that fails keeps the last good result.
 * **Schema:** `--schema on` makes the server constrain the output to the JSON structure (keys, types,
   operation names). Servers that answer 400/422 are retried once without it.

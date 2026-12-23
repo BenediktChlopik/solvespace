@@ -272,6 +272,12 @@ if(ENABLE_GUI)
         target_sources(solvespace PRIVATE platform/entrygui.cpp)
     endif()
 
+    # Picture of the part for the AI review loop (needs cairo for off-screen drawing).
+    if(NOT USE_QT_GUI OR USE_GTK4_GUI)
+        target_sources(solvespace PRIVATE aigui_render.cpp render/rendercairo.cpp)
+        target_compile_definitions(solvespace-core PRIVATE AI_HAVE_CAIRO)   # aigui.cpp lives in the core library
+    endif()
+
     add_dependencies(solvespace
         resources)
 
