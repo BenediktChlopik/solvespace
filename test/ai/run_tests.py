@@ -1140,6 +1140,99 @@ class TestBench(Work):
         self.assertIn("passed (100 %)", r.stdout)
 
 
+class TestReview(Work):
+    def body(self, plane="XY", *a, **k):
+        return TestPlanesAndBodies.body(self, plane, *a, **k)
+
+    def user(self, i):
+        c = self.srv.requests[i]["messages"][-1]["content"]
+        return c if isinstance(c, str) else "".join(p.get("text", "") for p in c)
+
+    def test_off_by_default(self):
+        self.srv = FakeLLM([json.dumps(self.body())])
+        r = self.llm(); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 1)
+
+    def test_satisfied_stops_after_one_look(self):
+        self.srv = FakeLLM([json.dumps(self.body(w=60, h=50)), json.dumps({"satisfied": True, "note": "matches"}), "{}"])
+        r = self.llm(extra=["--review", "3"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 2)
+        u = self.user(1)
+        self.assertIn("review:", u); self.assertIn("top view", u); self.assertIn("front view", u); self.assertIn("side view", u)
+        self.assertIn("x 0..60, y 0..50, z 0..5", u)
+        self.assertIn("satisfied", r.err)
+        self.assertAlmostEqual(self.report()["bbox"][0], 60, delta=0.01)
+
+    def test_model_corrects_after_looking(self):
+        self.srv = FakeLLM([json.dumps(self.body(w=60, h=50)), json.dumps(self.body(w=90, h=50)), json.dumps({"satisfied": True})])
+        r = self.llm(extra=["--review", "3"], prompt="a plate 90 wide")
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 3)
+        self.assertAlmostEqual(self.report()["bbox"][0], 90, delta=0.01)
+        # the second look shows the corrected part
+        self.assertIn("x 0..90", self.user(2))
+
+    def test_rounds_are_limited(self):
+        self.srv = FakeLLM([json.dumps(self.body(w=60 + i, h=50)) for i in range(6)])
+        r = self.llm(extra=["--review", "2"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 3)    # build + 2 review rounds
+
+    def test_failed_review_keeps_the_good_result(self):
+        self.srv = FakeLLM([json.dumps(self.body(w=60, h=50)), "garbage", "garbage"])
+        r = self.llm(extra=["--review", "2", "--retries", "1"])
+        self.assertEqual(r.returncode, 0, r.err)
+        rep = self.report()
+        self.assertEqual(rep["status"], "ok"); self.assertAlmostEqual(rep["bbox"][0], 60, delta=0.01)
+        self.assertIn("kept", r.err)
+
+    def test_text_views_show_the_shape(self):
+        # an L made of two bodies: the front view has empty cells
+        parts = {"allow_disconnected": True, "bodies": [self.body("XY", 0, 5, 40, 10, "A"), self.body("XZ", 0, 10, 10, 30, "B")]}
+        Path(self.f("l.json")).write_text(json.dumps(parts))
+        self.srv = FakeLLM([json.dumps(parts), json.dumps({"satisfied": True})])
+        self.llm(extra=["--review", "1"])
+        u = self.user(1)
+        front = u.split("front view")[1].split("side view")[0]
+        rows = [l for l in front.split("\n")[1:] if l and set(l) <= set("#.")]
+        self.assertTrue(rows and any("." in l for l in rows) and any("#" in l for l in rows))
+        top = u.split("top view")[1].split("front view")[0]
+        self.assertIn("#", top)
+
+    def test_small_context_gets_small_views(self):
+        self.srv = FakeLLM([json.dumps(self.body(w=60, h=50)), json.dumps({"satisfied": True})])
+        self.llm(extra=["--review", "1", "--context", "5000", "--prompt-profile", "compact"])
+        rows = [l for l in self.user(1).split("\n") if l and set(l) <= set("#.")]
+        self.assertTrue(all(len(l) <= 28 for l in rows) and rows)
+
+    def test_vision_sends_a_picture(self):
+        for api in ("openai", "ollama"):
+            with self.subTest(api=api):
+                self.srv = FakeLLM([json.dumps(self.body()), json.dumps({"satisfied": True})])
+                r = self.llm(api=api, extra=["--review", "1", "--vision", "on"])
+                self.assertEqual(r.returncode, 0, r.err)
+                m = self.srv.requests[1]["messages"][-1]
+                if api == "ollama":
+                    self.assertTrue(m["images"][0].startswith("iVBOR"))      # PNG
+                else:
+                    parts = [p for p in m["content"] if p["type"] == "image_url"]
+                    self.assertTrue(parts[0]["image_url"]["url"].startswith("data:image/png;base64,iVBOR"))
+                self.assertNotIn("images", self.srv.requests[0]["messages"][-1])
+                self.assertIsInstance(self.srv.requests[0]["messages"][-1]["content"], str)
+
+    def test_no_picture_without_vision(self):
+        self.srv = FakeLLM([json.dumps(self.body()), json.dumps({"satisfied": True})])
+        self.llm(extra=["--review", "1"])
+        self.assertIsInstance(self.srv.requests[1]["messages"][-1]["content"], str)
+
+    def test_review_with_plan(self):
+        self.srv = FakeLLM([json.dumps({"steps": ["a plate"]}), json.dumps(self.body()), json.dumps({"satisfied": True})])
+        r = self.llm(extra=["--plan", "--review", "1"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 3)
+
+
 class TestEditorState(Work):
     STATE = '{"selected":["L2"],"view":{"name":"front","screen_right":"+X","screen_up":"+Z"}}'
 

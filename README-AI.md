@@ -47,11 +47,13 @@ Binaries: `build/bin/solvespace` (GTK GUI), `build/bin/solvespace-cli`.
 
 ## Use
 
-**GUI:** Edit -> AI Assistant... Set the endpoint (e.g. `http://127.0.0.1:11434`), the API
-(Ollama or OpenAI-compatible), pick a model from the server's list, describe a part,
-generate. Requests run in the background; `[cancel]` stops them. In edit mode (default) the
-current sketch is sent along, so "make it 10 mm wider" works; the sketch is rewritten as one
-undo step (`[undo AI change]` or Edit -> Undo). Documents with content the JSON cannot
+**GUI:** Edit -> AI Assistant... opens a chat: your messages and the model's answers are listed,
+click "type a message", type, Enter sends. The first time (or under `[settings]`) set the endpoint
+(e.g. `http://127.0.0.1:11434`), the API (Ollama or OpenAI-compatible) and pick a model from the
+server's list. Requests run in the background; `[cancel]` stops them. In edit mode (default) the
+current sketch is sent along, so "make it 10 mm wider" works, and your last two requests in the chat
+as well; each change is one undo step (`[undo AI change]` or Edit -> Undo). After every build the model
+looks at its result and corrects it until it is satisfied (setting "self-review rounds", default 2). Documents with content the JSON cannot
 express (splines, other groups, ...) are refused, not damaged.
 
 **CLI:**
@@ -71,6 +73,7 @@ solvespace-cli ai-sketch --edit plate.slvs --print-sketch           # current sk
 | `--context <tokens>`, `--prompt-profile auto\|full\|compact` | small context windows (default 8192) |
 | `--max-parallel <n>` | max requests in flight per endpoint across all processes |
 | `--outline auto\|on\|off`, `--detail 0,2` | big parts: send a short outline, full JSON only of these bodies (and the selected ones) |
+| `--review <n>`, `--vision on\|off` | the model looks at its result up to n times (default 0 in the CLI, 2 in the GUI); with `--vision on` it also gets a picture |
 | `--plan` | split a big request into steps (see "Complex parts with small models") |
 | `--schema on\|off` | force the answer into a JSON schema (Ollama `format`, OpenAI `json_schema`); GUI: "force JSON schema" |
 | `--examples auto\|all` | with a small context, keep only the prompt examples that fit the request |
@@ -117,6 +120,12 @@ The model never has to write a whole big part in one answer:
 * **Planner (`--plan`, CLI):** one call splits the request into 2 to 12 self-contained steps with all
   sizes and positions; each step then runs as an ordinary edit of the part built so far, so one
   request never needs more context than one step. If step N fails, steps 1 to N-1 stay in the output file.
+* **Looking at the result (`--review n`):** after a build the model gets a "review:" block: the size
+  and volume of the solid, separate pieces, and three text views (top, front, side; `#` = material,
+  scale given, smaller on small contexts), so any model can "see" the part. With `--vision on` (model
+  must accept images) a rendered picture is sent as well: the isometric view in the CLI, the view you
+  have open in the GUI. The model answers `{"satisfied": true}` or a correction (full JSON or patch).
+  The loop ends when it is satisfied or after n rounds; a round that fails keeps the last good result.
 * **Schema:** `--schema on` makes the server constrain the output to the JSON structure (keys, types,
   operation names). Servers that answer 400/422 are retried once without it.
 * **Examples:** the built-in prompt keeps all examples as long as they fit; with less room only the ones that match the request.
@@ -151,7 +160,7 @@ published numbers.
 ## Tests
 
 ```sh
-python3 test/ai/run_tests.py build/bin/solvespace-cli             # 118 tests, no model needed
+python3 test/ai/run_tests.py build/bin/solvespace-cli             # 128 tests, no model needed
 python3 test/ai/check_prompt_examples.py build/bin/solvespace-cli # prompt examples really build
 python3 test/ai/fake_llm.py --port 11500 --reply good.json        # fake model for the GUI
 ```

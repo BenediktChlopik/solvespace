@@ -53,6 +53,10 @@ struct AiGuiState {
     struct ChatEntry { bool user; bool ok; std::string text; };
     std::vector<ChatEntry> chat;
     bool showSettings = false;
+    int reviewRound = 0;               // the model looks at its result, up to opt.review times
+    bool reviewing = false;            // the running request is such a look
+    std::vector<std::string> reviewImages;
+    std::string reviewText;
     std::string sent;                  // the description sent to the model (prompt + short chat history)
 
     std::shared_ptr<Job> job;
@@ -69,7 +73,7 @@ AiGuiState G;
 const char *KEY_ENDPOINT = "AiEndpoint", *KEY_API = "AiApi", *KEY_MODEL = "AiModel",
            *KEY_KEY = "AiApiKey", *KEY_TEMP = "AiTemperature", *KEY_RETRIES = "AiRetries",
            *KEY_PROMPT = "AiPrompt", *KEY_EDITMODE = "AiEditMode",
-           *KEY_PROMPTFILE = "AiPromptFile", *KEY_CONTEXT = "AiContext", *KEY_SCHEMA = "AiSchema";
+           *KEY_PROMPTFILE = "AiPromptFile", *KEY_CONTEXT = "AiContext", *KEY_SCHEMA = "AiSchema", *KEY_REVIEW = "AiReview", *KEY_VISION = "AiVision";
 
 void Load() {
     if(G.loaded) return;
@@ -87,6 +91,8 @@ void Load() {
     G.promptFile      = s->ThawString(KEY_PROMPTFILE, "");
     G.opt.contextTokens = (int)s->ThawInt(KEY_CONTEXT, 8192);
     G.opt.schema = s->ThawInt(KEY_SCHEMA, 0) != 0 ? "on" : "off";
+    G.opt.review = (int)s->ThawInt(KEY_REVIEW, 2);
+    G.opt.vision = s->ThawInt(KEY_VISION, 0) != 0 ? "on" : "off";
     if(G.opt.api != "ollama") G.opt.api = "openai";
 }
 
@@ -103,6 +109,8 @@ void Save() {
     s->FreezeString(KEY_PROMPTFILE, G.promptFile);
     s->FreezeInt(KEY_CONTEXT, (uint32_t)G.opt.contextTokens);
     s->FreezeInt(KEY_SCHEMA, G.opt.schema == "on" ? 1 : 0);
+    s->FreezeInt(KEY_REVIEW, (uint32_t)G.opt.review);
+    s->FreezeInt(KEY_VISION, G.opt.vision == "on" ? 1 : 0);
 }
 
 bool Busy() { return G.job != nullptr; }
@@ -153,15 +161,44 @@ void StartJob(std::shared_ptr<Job> job) {
     G.timer->RunAfter(150);
 }
 
+int Retries() { return G.reviewing ? std::min(G.opt.retries, 1) : G.opt.retries; }
+
 void StartChat() {
     std::shared_ptr<Job> job = std::make_shared<Job>();
     job->kind = Job::CHAT;
     job->opt  = G.opt;
     job->opt.maxOutputTokens = G.plan.outputTokens;
+    if(G.reviewing) { job->opt.reviewing = true; job->opt.reviewImages = G.reviewImages; }
     job->msgs = G.msgs;
+    if(G.reviewing)
+        G.status = ssprintf("looking at the result (round %d/%d), attempt %d/%d... %s", G.reviewRound, G.opt.review,
+                            G.attempt + 1, Retries() + 1, G.plan.note.c_str());
+    else
     G.status  = ssprintf("asking %s (attempt %d/%d)... %s", G.opt.model.c_str(),
-                         G.attempt + 1, G.opt.retries + 1, G.plan.note.c_str());
+                         G.attempt + 1, Retries() + 1, G.plan.note.c_str());
     StartJob(job);
+}
+
+// Shows the model what it built (size, text views, a picture of the view if "vision" is on) and
+// asks whether it is satisfied. Returns false if that is not possible (nothing happens then).
+bool StartReview() {
+    AiOptions o = G.opt;
+    o.reviewing = true; o.editorState.clear();
+    std::string ierr, cur, why;
+    o.reviewText.clear(); o.reviewImages.clear();
+    if(!AiInspect(o, &o.reviewText, &o.reviewImages, &ierr)) return false;
+    if(!AiExportSketch(&cur, &why)) return false;
+    AiPlan p; std::string perr;
+    if(!AiPlanMessages(o, G.sent, cur, nullptr, &p, &perr)) return false;
+    G.reviewRound++;
+    G.reviewing = true;
+    G.reviewImages = o.reviewImages;
+    G.reviewText = o.reviewText;
+    G.current = cur;
+    G.plan = p; G.msgs = p.msgs; G.keepMsgs = p.msgs.size();
+    G.attempt = 0;
+    StartChat();
+    return true;
 }
 
 } // namespace
@@ -195,6 +232,7 @@ void AiGuiPoll() {
         // The server found the request too large for the model: retry once with the compact prompt.
         if(AiLooksLikeContextOverflow(job->err) && G.plan.profile == "full" && !G.havePromptData) {
             AiOptions o = G.opt; o.profile = "compact";
+            if(G.reviewing) { o.reviewing = true; o.reviewText = G.reviewText; }
             AiPlan p; std::string e;
             if(AiPlanMessages(o, G.sent, G.current, nullptr, &p, &e)) {
                 G.plan = p; G.msgs = p.msgs; G.keepMsgs = p.msgs.size();
@@ -204,35 +242,52 @@ void AiGuiPoll() {
             }
         }
         G.status = "failed: " + job->err;
+        if(G.reviewing) G.status = "review stopped, the result stays as it is: " + job->err;
+        G.reviewing = false;
         ChatAdd(false, G.status, false);
         Refresh();
         return;
     }
+    if(G.reviewing) {
+        std::string note;
+        if(AiIsSatisfied(job->reply, &note)) {
+            G.reviewing = false;
+            G.status = "satisfied" + (note.empty() ? std::string() : ": " + note);
+            ChatAdd(false, "looked at the result: " + G.status);
+            Refresh();
+            return;
+        }
+    }
     std::string report, json;
-    // In edit mode the current sketch is rewritten in place as one undo step; a hard
-    // failure restores the document by itself.
-    int r = AiBuildDocument(job->reply, &report, &json, G.editMode);
+    // The current sketch is rewritten in place as one undo step; a hard failure restores the
+    // document by itself. A review round always changes the document that was just built.
+    const bool inPlace = G.editMode || G.reviewing;
+    int r = AiBuildDocument(job->reply, &report, &json, inPlace);
     SS.GW.ClearSuper();
-    if(G.editMode && r == 1 && G.attempt < G.opt.retries) {
+    if(inPlace && r == 1 && G.attempt < Retries()) {
         // Usable but incomplete, and another round is coming: take this attempt back.
         SS.UndoUndo();
         SS.UndoClearStack(&SS.redo);
         SS.UndoEnableMenus();
         SS.GW.ClearSuper();
     }
-    if(r == 0 || (r == 1 && G.attempt >= G.opt.retries)) {
+    if(r == 0 || (r == 1 && G.attempt >= Retries())) {
         G.status = report;
-        ChatAdd(false, report, r == 0);
+        ChatAdd(false, std::string(G.reviewing ? "changed after looking: " : "") + report, r == 0);
         if(G.editMode) G.undoCountAfter = SS.undo.cnt;
-        else GraphicsWindow::MenuView(Command::ZOOM_TO_FIT);
+        else if(!G.reviewing) GraphicsWindow::MenuView(Command::ZOOM_TO_FIT);
         SS.unsaved = true;
-    } else if(G.attempt < G.opt.retries) {
+        // Let the model look at what came out.
+        if(G.opt.review > 0 && G.reviewRound < G.opt.review && StartReview()) { Refresh(); return; }
+        G.reviewing = false;
+    } else if(G.attempt < Retries()) {
         G.attempt++;
         AiOptions o = G.opt; o.maxOutputTokens = G.plan.outputTokens;
         AiAddCorrection(&G.msgs, G.keepMsgs, job->reply, report, o);
         StartChat();
     } else {
-        G.status = "rejected: " + report;
+        G.status = G.reviewing ? "review change rejected, the result stays as it is: " + report : "rejected: " + report;
+        G.reviewing = false;
         ChatAdd(false, G.status, false);
     }
     Refresh();
@@ -255,6 +310,12 @@ void ScreenTemperature(int, uint32_t) { Edit(TextWindow::Edit::AI_TEMPERATURE, s
 void ScreenContext(int, uint32_t)     { Edit(TextWindow::Edit::AI_CONTEXT, ssprintf("%d", G.opt.contextTokens)); }
 void ScreenRetries(int, uint32_t)     { Edit(TextWindow::Edit::AI_RETRIES, ssprintf("%d", G.opt.retries)); }
 void ScreenPrompt(int, uint32_t)      { Edit(TextWindow::Edit::AI_PROMPT, G.prompt, 3); }
+
+void ScreenReview(int, uint32_t) { Edit(TextWindow::Edit::AI_REVIEW, ssprintf("%d", G.opt.review)); }
+void ScreenToggleVision(int, uint32_t) {
+    G.opt.vision = (G.opt.vision == "on") ? "off" : "on";
+    Save();
+}
 
 void ScreenToggleSchema(int, uint32_t) {
     G.opt.schema = (G.opt.schema == "on") ? "off" : "on";
@@ -335,6 +396,8 @@ void ScreenGenerate(int, uint32_t) {
     G.msgs     = G.plan.msgs;
     G.keepMsgs = G.msgs.size();
     G.attempt  = 0;
+    G.reviewRound = 0;
+    G.reviewing = false;
     StartChat();
 }
 
@@ -342,6 +405,7 @@ void ScreenCancel(int, uint32_t) {
     if(G.job) G.job->cancel = true;   // stops waiting between retries
     G.job = nullptr;   // the worker finishes in the background; its result is dropped
     G.status = "cancelled";
+    G.reviewing = false;
     ChatAdd(false, "cancelled", false);
 }
 
@@ -451,6 +515,9 @@ void TextWindow::ShowAiAssistant() {
 
     Printf(false, "%Ft force JSON schema %Fd%s %Fl%Ll%f[switch]%E", G.opt.schema == "on" ? "on" : "off",
            &ScreenToggleSchema);
+    Printf(false, "%Ft self-review rounds %Fd%d %Fl%Ll%f[change]%E", G.opt.review, &ScreenReview);
+    Printf(false, "%Ft send picture to model %Fd%s %Fl%Ll%f[switch]%E", G.opt.vision == "on" ? "on" : "off",
+           &ScreenToggleVision);
     Printf(false, "");
     Printf(false, "%Ft mode%E");
     Printf(false, "%Bd   %s %Fl%Ll%f[switch]%E",
@@ -559,6 +626,7 @@ bool TextWindow::EditControlDoneForAi(const std::string &s) {
         case Edit::AI_TEMPERATURE: G.opt.temperature = std::min(2.0, std::max(0.0, atof(s.c_str()))); break;
         case Edit::AI_CONTEXT:     G.opt.contextTokens = std::min(1000000, std::max(1024, atoi(s.c_str()))); break;
         case Edit::AI_RETRIES:     G.opt.retries = std::min(10, std::max(0, atoi(s.c_str()))); break;
+        case Edit::AI_REVIEW:      G.opt.review = std::min(8, std::max(0, atoi(s.c_str()))); break;
         case Edit::AI_PROMPT:      G.prompt = s; break;
         case Edit::AI_PROMPT_FILE: G.promptFile = s; break;
         case Edit::AI_CHAT:        Send(s); return true;

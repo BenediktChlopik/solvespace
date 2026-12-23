@@ -388,13 +388,29 @@ bool LlmChatOnce(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::st
                  std::string *err, const std::atomic<bool> *cancel = nullptr) {
     std::ostringstream b;
     b << "{\"model\":" << JsonEscape(opt.model) << ",\"stream\":false,\"messages\":[";
+    bool ollama = (opt.api != "openai");
+    size_t lastUser = msgs.size();
+    for(size_t i = 0; i < msgs.size(); i++) if(msgs[i].role == "user") lastUser = i;
+    const bool pics = !opt.reviewImages.empty() && opt.vision == "on" && lastUser < msgs.size();
     for(size_t i = 0; i < msgs.size(); i++) {
         if(i) b << ",";
+        if(pics && i == lastUser) {
+            if(ollama) {
+                b << "{\"role\":\"user\",\"content\":" << JsonEscape(msgs[i].content) << ",\"images\":[";
+                for(size_t k = 0; k < opt.reviewImages.size(); k++) b << (k ? "," : "") << JsonEscape(opt.reviewImages[k]);
+                b << "]}";
+            } else {
+                b << "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":" << JsonEscape(msgs[i].content) << "}";
+                for(const std::string &im : opt.reviewImages)
+                    b << ",{\"type\":\"image_url\",\"image_url\":{\"url\":" << JsonEscape("data:image/png;base64," + im) << "}}";
+                b << "]}";
+            }
+            continue;
+        }
         b << "{\"role\":" << JsonEscape(msgs[i].role) << ",\"content\":"
           << JsonEscape(msgs[i].content) << "}";
     }
     b << "]";
-    bool ollama = (opt.api != "openai");
     if(ollama) {
         // Without num_ctx Ollama silently cuts the prompt to its own default window.
         if(opt.schema == "on") b << ",\"format\":" << (opt.schemaJson.empty() ? PartSchema() : opt.schemaJson);
@@ -549,6 +565,10 @@ SMALL ANSWERS FOR BIG PARTS
 - When current_sketch is {"outline":true,"bodies":[...],"detail":[...]}, the part is too large to send in full. Each outline entry has the body number "i", its plane, offset, extrude, a count of entities, and "box" = its world bounding box [[x0,y0,z0],[x1,y1,z1]]. "detail" holds the full JSON of the selected bodies.
 - Answer with a patch, not the whole part: {"patch":[OP,...]}. OPs: {"op":"add_body","body":BODY} (optional "index" = position), {"op":"replace_body","index":i,"body":BODY}, {"op":"remove_body","index":i}, {"op":"set","index":i,"path":"extrude.depth","value":12} (path like "extrude.depth", "offset", "constraints[3].value", "entities[0].p2"). Body numbers are the outline's "i" and refer to the part before the patch; operations run in order, so remove higher numbers first. The patch may also be used with a full current_sketch of several bodies. A patch only works on an existing part.
 
+LOOKING AT YOUR RESULT (optional "review:" lines)
+- A "review:" block means you are checking your own earlier result. It tells the size of the solid and shows three views as text: '#' = material, '.' = empty; top view = x right, y up; front view = x right, z up; side view = y right, z up (the scale is given). Compare it with the request: sizes, missing or extra parts, holes, floating pieces.
+- If it is right, answer exactly {"satisfied":true}. If something is wrong, answer the corrected part (complete JSON or a patch) as always. Fix real differences from the request only; do not redesign what is fine.
+
 THE EDITOR (optional "editor_state" line after current_sketch)
 - It tells what the user sees: "selected" = ids from current_sketch that are selected right now ("L2", "C1", "L1.p1"; a face or edge of the solid is given as the sketch item it comes from, counted in "selected_on_solid"; "selected_other" / "selected_constraints" = counts of items that have no id); "view" = what the screen shows (name top/front/right/..., screen_right / screen_up = the world axes that point right and up on the screen); "drawing_on" = plane, offset and body the user is sketching on; "free_dof" = degrees of freedom still open there.
 - Requests like "this hole", "the selected line", "make it taller", "move it to the left" refer to it: act on the selected ids, and take left/right/up/down from the view. With nothing selected, "this" means the whole part. Never output editor_state; it is not part of the answer.
@@ -672,6 +692,7 @@ Rules:
 - Cut: "extrude":{"depth":d,"mode":"cut"} removes the body from the bodies before it (not allowed first); start it ~1 mm outside the part and reach past the far side, never exactly in a face.
 - "params":{"W":60} lets numbers be expressions: "depth":"W/10". "repeat":{"count":4,"x":50,"y":0,"offset":0} on a BODY makes shifted copies (no "fix" constraints).
 - Current_sketch {"outline":true,...} = big part, only a summary (i, plane, offset, extrude, box) plus "detail" bodies: answer {"patch":[{"op":"add_body","body":B},{"op":"replace_body","index":i,"body":B},{"op":"remove_body","index":i},{"op":"set","index":i,"path":"extrude.depth","value":12}]}; indices = outline "i", ops run in order.
+- A "review:" block = your own result as size + text views ('#' material). Right: answer exactly {"satisfied":true}. Wrong: answer the corrected part (full JSON or patch).
 - Optional "editor_state" line: "selected" = ids selected in the editor ("this"/"the selected" means them), "view" = screen_right / screen_up world axes (for left/right/up/down), "drawing_on" = plane/offset/body being sketched. Never output it.
 
 EXAMPLE 1
@@ -1540,6 +1561,134 @@ static std::vector<std::string> SolidPieces() {
     return res;
 }
 
+//-----------------------------------------------------------------------------
+// Looking at the result: text views of the solid (for any model) and a picture (vision models)
+//-----------------------------------------------------------------------------
+static std::function<bool(const std::string &, std::string *)> g_render;
+static void SetRenderHookImpl(const std::function<bool(const std::string &, std::string *)> &hook) { g_render = hook; }
+
+static std::string Base64(const std::string &in) {
+    static const char *t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    size_t i = 0;
+    for(; i + 2 < in.size(); i += 3) {
+        unsigned v = ((unsigned char)in[i] << 16) | ((unsigned char)in[i + 1] << 8) | (unsigned char)in[i + 2];
+        out += t[v >> 18]; out += t[(v >> 12) & 63]; out += t[(v >> 6) & 63]; out += t[v & 63];
+    }
+    if(i + 1 == in.size()) {
+        unsigned v = (unsigned char)in[i] << 16;
+        out += t[v >> 18]; out += t[(v >> 12) & 63]; out += "==";
+    } else if(i + 2 == in.size()) {
+        unsigned v = ((unsigned char)in[i] << 16) | ((unsigned char)in[i + 1] << 8);
+        out += t[v >> 18]; out += t[(v >> 12) & 63]; out += t[(v >> 6) & 63]; out += "=";
+    }
+    return out;
+}
+
+// One view of the solid as text: '#' where there is material, '.' where there is none.
+// u, v = the two world axes that go right and up; one column is s mm wide and one line 2*s mm tall.
+static std::string AsciiView(const SMesh &mesh, int u, int v, const char *title, int maxCols, int maxRows,
+                             const double lo[3], const double hi[3]) {
+    double eu = hi[u] - lo[u], ev = hi[v] - lo[v];
+    if(eu <= 0 || ev <= 0) return std::string(title) + ": (flat)\n";
+    double sc = std::max(eu / maxCols, ev / (2.0 * maxRows));
+    int W = std::max(1, std::min(maxCols, (int)std::ceil(eu / sc - 1e-9)));
+    int H = std::max(1, std::min(maxRows, (int)std::ceil(ev / (2 * sc) - 1e-9)));
+    std::vector<char> g((size_t)W * H, 0);
+    auto proj = [&](const Vector &p, double *x, double *y) {
+        double c[3] = {p.x, p.y, p.z};
+        *x = (c[u] - lo[u]) / sc;                 // column units
+        *y = (c[v] - lo[v]) / (2 * sc);           // line units, upwards
+    };
+    for(const STriangle &t : mesh.l) {
+        double x[3], y[3];
+        proj(t.a, &x[0], &y[0]); proj(t.b, &x[1], &y[1]); proj(t.c, &x[2], &y[2]);
+        double det = (y[1] - y[2]) * (x[0] - x[2]) + (x[2] - x[1]) * (y[0] - y[2]);
+        if(std::fabs(det) < 1e-12) continue;
+        int c0 = std::max(0, (int)std::floor(std::min({x[0], x[1], x[2]}))), c1 = std::min(W - 1, (int)std::floor(std::max({x[0], x[1], x[2]})));
+        int r0 = std::max(0, (int)std::floor(std::min({y[0], y[1], y[2]}))), r1 = std::min(H - 1, (int)std::floor(std::max({y[0], y[1], y[2]})));
+        for(int r = r0; r <= r1; r++) for(int c = c0; c <= c1; c++) {
+            double px = c + 0.5, py = r + 0.5;
+            double a = ((y[1] - y[2]) * (px - x[2]) + (x[2] - x[1]) * (py - y[2])) / det;
+            double b = ((y[2] - y[0]) * (px - x[2]) + (x[0] - x[2]) * (py - y[2])) / det;
+            if(a >= -1e-9 && b >= -1e-9 && 1 - a - b >= -1e-9) g[(size_t)r * W + c] = 1;
+        }
+    }
+    static const char *ax = "xyz";
+    std::string out = ssprintf("%s (right = %c, up = %c; 1 column = %s mm, 1 line = %s mm)\n", title, ax[u], ax[v],
+                               Num9(std::round(sc * 100) / 100).c_str(), Num9(std::round(2 * sc * 100) / 100).c_str());
+    for(int r = H - 1; r >= 0; r--) {
+        std::string line;
+        for(int c = 0; c < W; c++) line += g[(size_t)r * W + c] ? '#' : '.';
+        out += line + "\n";
+    }
+    return out;
+}
+
+static bool InspectImpl(const AiOptions &opt, std::string *text, std::vector<std::string> *images, std::string *err) {
+    std::string cur, why;
+    if(!AiExportSketch(&cur, &why)) { *err = why; return false; }
+    Group *last = nullptr;
+    for(hGroup hg : SK.groupOrder) {
+        Group *g = SK.GetGroup(hg);
+        if(g->type == Group::Type::EXTRUDE) last = g;
+    }
+    if(!last || last->runningShell.IsEmpty()) {
+        *text = "You are checking your own earlier result against the request. It has no solid (a flat sketch only).";
+        return true;
+    }
+    SMesh mesh = {};
+    last->runningShell.TriangulateInto(&mesh);
+    double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30}, vol6 = 0;
+    for(const STriangle &t : mesh.l) {
+        for(Vector p : {t.a, t.b, t.c}) {
+            double c[3] = {p.x, p.y, p.z};
+            for(int k = 0; k < 3; k++) { lo[k] = std::min(lo[k], c[k]); hi[k] = std::max(hi[k], c[k]); }
+        }
+        vol6 += t.a.Dot(t.b.Cross(t.c));
+    }
+    std::string o = ssprintf("solid: x %s..%s, y %s..%s, z %s..%s mm, volume %s mm3.\n",
+                             Num9(lo[0]).c_str(), Num9(hi[0]).c_str(), Num9(lo[1]).c_str(), Num9(hi[1]).c_str(),
+                             Num9(lo[2]).c_str(), Num9(hi[2]).c_str(), Num9(std::round(std::fabs(vol6) / 6.0)).c_str());
+    std::vector<std::string> pieces = SolidPieces();
+    if(pieces.size() > 1) o += std::to_string(pieces.size()) + " separate pieces.\n";
+    // size of the text views follows the room in the context window
+    int cols = 40, rows = 14;
+    if(opt.contextTokens > 0 && opt.contextTokens < 6000) { cols = 28; rows = 9; }
+    if(opt.contextTokens > 0 && opt.contextTokens < 3000) { cols = 20; rows = 6; }
+    o += AsciiView(mesh, 0, 1, "top view", cols, rows, lo, hi);
+    o += AsciiView(mesh, 0, 2, "front view", cols, rows, lo, hi);
+    o += AsciiView(mesh, 1, 2, "side view", cols, rows, lo, hi);
+    mesh.Clear();
+    *text = "You are checking your own earlier result against the request. This is what it looks like now:\n" + o;
+    if(opt.vision == "on" && g_render && images) {
+        const char *tmp = getenv("TMPDIR");
+        if(!tmp) tmp = getenv("TEMP");
+        std::string path = std::string(tmp ? tmp : "/tmp") + "/ai-view-" +
+                           std::to_string((long long)std::chrono::steady_clock::now().time_since_epoch().count()) + ".png";
+        std::string e2;
+        if(g_render(path, &e2)) {
+            std::ifstream f(path, std::ios::binary);
+            std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            std::remove(path.c_str());
+            if(!data.empty()) images->push_back(Base64(data));
+        }
+    }
+    return true;
+}
+
+static bool IsSatisfiedImpl(const std::string &reply, std::string *note) {
+    Json j; std::string pe;
+    if(!JsonParser(ExtractJson(reply)).Parse(&j, &pe) || j.t != Json::OBJ) return false;
+    const Json *s = j.Get("satisfied");
+    if(!s || s->t != Json::BOOL || !s->b) return false;
+    for(const std::string &k : j.keys)
+        if(k == "entities" || k == "bodies" || k == "patch") return false;   // it also gave a change: apply that
+    const Json *n = j.Get("note");
+    if(note && n && n->t == Json::STR) *note = n->s.substr(0, 300);
+    return true;
+}
+
 Status Builder::Build(const Json &root, bool inPlace) {
     Json expanded;
     if(root.t == Json::OBJ && root.Get("patch")) {
@@ -2397,6 +2546,9 @@ bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath,
     return Save(outPath);
 }
 
+static bool g_reviewSatisfied = false;
+static std::string g_reviewNote;
+
 bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string &outPath,
            const std::string &editFile) {
     AiOptions opt = optIn;
@@ -2414,6 +2566,11 @@ bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string 
     std::string current;
     if(editing) { if(!LoadForEdit(editFile, &current)) return false; }
     else SS.Init();
+    if(opt.reviewing) {
+        std::string ierr;
+        opt.reviewText.clear(); opt.reviewImages.clear();
+        if(!InspectImpl(opt, &opt.reviewText, &opt.reviewImages, &ierr)) return fail("cannot inspect the result: " + ierr);
+    }
 
     AiPlan plan;
     std::string perr;
@@ -2453,6 +2610,14 @@ bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string 
         }
         std::string json = ExtractJson(reply);
         std::string unused;
+        if(opt.reviewing) {
+            std::string note;
+            if(IsSatisfiedImpl(reply, &note)) {
+                g_reviewSatisfied = true; g_reviewNote = note;
+                fprintf(stderr, "[ai] review: satisfied%s%s\n", note.empty() ? "" : " - ", note.c_str());
+                return true;
+            }
+        }
         if(editing && attempt > 0 && !LoadForEdit(editFile, &unused)) return false;
         Status st = BuildFromText(json, &report, editing);
         fprintf(stderr, "[ai] %s\n", report.c_str());
@@ -2571,6 +2736,33 @@ bool AiRunPlanned(const std::string &prompt, const AiOptions &optIn, const std::
     return true;
 }
 
+bool AiRunPlanned(const std::string &prompt, const AiOptions &optIn, const std::string &outPath,
+                  const std::string &editFile);
+
+// A run followed by up to opt.review rounds in which the model looks at the result and either
+// is satisfied or corrects it. A failed round keeps the last good result.
+static bool AiRunReviewed(const std::string &prompt, const AiOptions &opt, const std::string &outPath,
+                          const std::string &editFile, bool planned) {
+    bool ok = planned ? AiRunPlanned(prompt, opt, outPath, editFile) : AiRun(prompt, opt, outPath, editFile);
+    if(!ok || opt.review <= 0) return ok;
+    for(int i = 1; i <= opt.review; i++) {
+        AiOptions o = opt;
+        o.reviewing = true; o.editorState.clear();
+        o.retries = std::min(o.retries, 1);
+        AiReport before = gLastReport;
+        g_reviewSatisfied = false;
+        fprintf(stderr, "[ai] review round %d/%d\n", i, opt.review);
+        if(!AiRun(prompt, o, outPath, outPath)) {
+            fprintf(stderr, "[ai] review round %d failed; the result of the round before is kept.\n", i);
+            gLastReport = before;
+            return true;
+        }
+        if(g_reviewSatisfied) return true;
+    }
+    fprintf(stderr, "[ai] review: no more rounds; keeping the latest result.\n");
+    return true;
+}
+
 bool AiCommand(const std::vector<std::string> &args) {
     AiOptions opt;
     std::string prompt, out, fromJson, reportJson, editFile;
@@ -2615,6 +2807,11 @@ bool AiCommand(const std::vector<std::string> &args) {
         else if(a == "--edit") editFile = need(i);
         else if(a == "--print-sketch") printSketch = true;
         else if(a == "--plan") planned = true;
+        else if(a == "--review") opt.review = std::min(8, std::max(0, atoi(need(i).c_str())));
+        else if(a == "--vision") {
+            opt.vision = need(i);
+            if(opt.vision != "on" && opt.vision != "off") { fprintf(stderr, "--vision: on or off.\n"); return false; }
+        }
         else if(a == "--schema") {
             opt.schema = need(i);
             if(opt.schema != "on" && opt.schema != "off") { fprintf(stderr, "--schema: on or off.\n"); return false; }
@@ -2654,7 +2851,7 @@ bool AiCommand(const std::vector<std::string> &args) {
             return false;
         }
     }
-    return finish(planned ? AiRunPlanned(prompt, opt, out, editFile) : AiRun(prompt, opt, out, editFile));
+    return finish(AiRunReviewed(prompt, opt, out, editFile, planned));
 }
 
 //-----------------------------------------------------------------------------
@@ -2662,10 +2859,11 @@ bool AiCommand(const std::vector<std::string> &args) {
 //-----------------------------------------------------------------------------
 // One user turn: the layout that the built-in prompt and any prompt file describe.
 static std::string UserTurn(const std::string &description, const std::string &currentSketch,
-                            const std::string &editorState = "") {
+                            const std::string &editorState = "", const std::string &review = "") {
     return "description: " + description + "\ncurrent_sketch: " +
            (currentSketch.empty() ? std::string("none") : currentSketch) +
-           (editorState.empty() ? std::string() : "\neditor_state: " + editorState);
+           (editorState.empty() ? std::string() : "\neditor_state: " + editorState) +
+           (review.empty() ? std::string() : "\nreview:\n" + review);
 }
 
 //-----------------------------------------------------------------------------
@@ -2760,7 +2958,8 @@ bool AiLooksLikeContextOverflow(const std::string &err) { return LooksLikeContex
 static std::vector<AiChatMessage> BuildMessages(const std::string &system, const AiPrompt *prompt,
                                                 const std::string &description,
                                                 const std::string &currentSketch,
-                                                const std::string &editorState) {
+                                                const std::string &editorState,
+                                                const std::string &review) {
     std::vector<AiChatMessage> m;
     m.push_back({"system", system});
     if(prompt) {
@@ -2769,7 +2968,7 @@ static std::vector<AiChatMessage> BuildMessages(const std::string &system, const
             m.push_back({"assistant", d.sketchJson});
         }
     }
-    m.push_back({"user", UserTurn(description, currentSketch, editorState)});
+    m.push_back({"user", UserTurn(description, currentSketch, editorState, review)});
     return m;
 }
 
@@ -2851,7 +3050,7 @@ bool AiPlanMessages(const AiOptions &opt, const std::string &description,
     }
     int ctx = opt.contextTokens, reserve = OutputReserve(opt, outlined ? std::string() : currentSketch), needed = 0;
     for(const Cand &c : cands) {
-        std::vector<AiChatMessage> m = BuildMessages(c.system, prompt, description, sketchSent, opt.editorState);
+        std::vector<AiChatMessage> m = BuildMessages(c.system, prompt, description, sketchSent, opt.editorState, opt.reviewText);
         int tok = MessageTokens(m);
         needed = std::max(needed, tok + reserve);
         if(ctx <= 0 || tok + reserve <= ctx) {
@@ -2868,7 +3067,7 @@ bool AiPlanMessages(const AiOptions &opt, const std::string &description,
     int smallest = 1 << 30;
     for(const Cand &c : cands)
         smallest = std::min(smallest, MessageTokens(BuildMessages(c.system, prompt, description,
-                                                                  sketchSent, opt.editorState)) + reserve);
+                                                                  sketchSent, opt.editorState, opt.reviewText)) + reserve);
     *err = ssprintf("The request needs about %d tokens (prompt, %s and room for the answer) but the "
                     "context window is %d. Use a model/setting with a larger context (--context), "
                     "a shorter description%s.", smallest,
@@ -2926,6 +3125,12 @@ bool AiChat(const AiOptions &opt, const std::vector<AiChatMessage> &msgs, std::s
     for(const AiChatMessage &x : msgs) m.push_back({x.role, x.content});
     return LlmChat(opt, m, reply, err, cancel, onRetry);
 }
+
+bool AiInspect(const AiOptions &opt, std::string *text, std::vector<std::string> *images, std::string *err) {
+    return InspectImpl(opt, text, images, err);
+}
+bool AiIsSatisfied(const std::string &reply, std::string *note) { return IsSatisfiedImpl(reply, note); }
+void AiSetRenderHook(const std::function<bool(const std::string &, std::string *)> &hook) { SetRenderHookImpl(hook); }
 
 bool AiListModels(const AiOptions &opt, std::vector<std::string> *models, std::string *err) {
     bool ollama = (opt.api != "openai");

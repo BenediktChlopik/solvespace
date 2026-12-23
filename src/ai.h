@@ -50,6 +50,14 @@ struct AiOptions {
     std::string schemaJson;         // internal: schema override (planner)
     // Built-in full prompt: "auto" = only the examples that fit the request when the context is small.
     std::string examples = "auto";  // "auto" or "all"
+    // Self review: after a build the model is shown what came out (size, three text views, and a
+    // picture if vision is on) and either says {"satisfied":true} or answers a correction; at most
+    // this many rounds.
+    int review = 0;
+    std::string vision = "off";           // "on": also send a rendered picture (model must accept images)
+    bool reviewing = false;               // internal: this request is a review round
+    std::string reviewText;               // internal: the "review:" line
+    std::vector<std::string> reviewImages;   // internal: base64 PNGs for the last user message
 };
 
 // A replacement system prompt plus worked examples (--prompt-file), as JSON:
@@ -72,6 +80,15 @@ struct AiReport {
 };
 const AiReport &AiLastReport();
 std::string AiReportToJson(const AiReport &r);
+
+// What the model gets to see after a build: size, bodies and three text views of the solid in the
+// open document (and a picture of the current view, if opt.vision is "on" and a renderer is set).
+bool AiInspect(const AiOptions &opt, std::string *text, std::vector<std::string> *imagesBase64,
+               std::string *err);
+// True if the reply is {"satisfied": true[, "note": "..."]}.
+bool AiIsSatisfied(const std::string &reply, std::string *note);
+// Renders the current view to a PNG file (set by the program that has a renderer).
+void AiSetRenderHook(const std::function<bool(const std::string &pngPath, std::string *err)> &hook);
 
 // Builds the model described by `json` into a fresh SS/SK state. Returns true
 // if the sketch solved without errors. `report` receives a human/LLM readable
