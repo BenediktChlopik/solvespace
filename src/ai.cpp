@@ -665,6 +665,18 @@ answer:
 {"bodies":[{"plane":"XY","entities":[{"id":"B","type":"rectangle","p1":[0,0],"p2":[40,30]}],"constraints":[{"type":"coincident","a":"B.p1","b":"ORIGIN"},{"type":"distance","a":"B.p1","b":"B.p2","value":40},{"type":"distance","a":"B.p2","b":"B.p3","value":30}],"extrude":{"depth":4}},{"plane":"XZ","offset":26,"entities":[{"id":"U","type":"rectangle","p1":[0,0],"p2":[40,30]}],"constraints":[{"type":"coincident","a":"U.p1","b":"ORIGIN"},{"type":"distance","a":"U.p1","b":"U.p2","value":40},{"type":"distance","a":"U.p2","b":"U.p3","value":30}],"extrude":{"depth":4}}]})PROMPT";
 
 // Short version for small context windows (about a third of the size).
+// Smallest built-in prompt (about 450 tokens) for context windows of 1k-2k tokens: the format,
+// the constraint names and one worked example, nothing else.
+const char *SYSTEM_PROMPT_MICRO = R"PROMPT(CAD assistant. Answer with ONE JSON object only, no prose, no fences. mm, degrees. Points [x,y], ORIGIN=[0,0].
+{"entities":[ENT,..],"constraints":[{"type":T,"a":REF,"b":REF,"value":n}],"extrude":{"depth":n}}
+ENT: {"id":"R1","type":"rectangle","p1":[x,y],"p2":[x,y]} | circle "center","r" | line "p1","p2" | arc "center","p1","p2" (counter-clockwise).
+T: coincident horizontal vertical parallel perpendicular equal distance distance_x distance_y diameter radius angle midpoint fix; only distance*, diameter, radius, angle have "value".
+REF: "L1" "L1.p1" "C1.c" "ORIGIN"; rectangle "R1.p1" lower-left "R1.p2" lower-right "R1.p3" upper-right "R1.p4" upper-left.
+"plane":"XY"|"XZ"|"YZ", "offset":mm. Several solids: {"bodies":[BODY,..]}, BODY = plane, offset, entities, constraints, extrude; overlap them 1 mm. "extrude":{"depth":d,"mode":"cut"} cuts.
+Input "description: ..", "current_sketch: none" or JSON: answer the COMPLETE changed JSON; for {"outline":true,..} answer {"patch":[{"op":"set","index":0,"path":"extrude.depth","value":12}]} (ops add_body replace_body remove_body set). "review:" = your result: fine -> {"satisfied":true}, else corrected JSON.
+Example: plate 80x50x5, hole dia 4 at 10,10:
+{"entities":[{"id":"R1","type":"rectangle","p1":[0,0],"p2":[80,50]},{"id":"H1","type":"circle","center":[10,10],"r":2}],"constraints":[{"type":"coincident","a":"R1.p1","b":"ORIGIN"},{"type":"distance","a":"R1.p1","b":"R1.p2","value":80},{"type":"distance","a":"R1.p2","b":"R1.p3","value":50},{"type":"distance_x","a":"R1.p1","b":"H1.c","value":10},{"type":"distance_y","a":"R1.p1","b":"H1.c","value":10},{"type":"diameter","a":"H1","value":4}],"extrude":{"depth":5}})PROMPT";
+
 const char *SYSTEM_PROMPT_COMPACT = R"PROMPT(You are the CAD assistant in SolveSpace. Turn the request into a 2D sketch on a coordinate plane plus an optional extrusion; a part of several solids is a list of such bodies. Reply with one JSON object only: no prose, no ``` fences, no comments. Units: mm and degrees. Points are [x,y]. ORIGIN is [0,0].
 
 Request: "description: ..." and "current_sketch: none" (new sketch) or the JSON of the existing sketch. To change a sketch, answer with the COMPLETE changed JSON: keep all ids and everything the change does not touch, change the constraint values (not only coordinates). A missing "extrude" keeps the existing one.
@@ -1656,6 +1668,7 @@ static bool InspectImpl(const AiOptions &opt, std::string *text, std::vector<std
     int cols = 40, rows = 14;
     if(opt.contextTokens > 0 && opt.contextTokens < 6000) { cols = 28; rows = 9; }
     if(opt.contextTokens > 0 && opt.contextTokens < 3000) { cols = 20; rows = 6; }
+    if(opt.contextTokens > 0 && opt.contextTokens < 1600) { cols = 14; rows = 4; }
     o += AsciiView(mesh, 0, 1, "top view", cols, rows, lo, hi);
     o += AsciiView(mesh, 0, 2, "front view", cols, rows, lo, hi);
     o += AsciiView(mesh, 1, 2, "side view", cols, rows, lo, hi);
@@ -2591,10 +2604,11 @@ bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string 
         for(const AiChatMessage &m : msgs) cm.push_back({m.role, m.content});
         if(!LlmChat(opt, cm, &reply, &err, nullptr, note)) {
             // The server says the request does not fit: switch to the compact prompt once.
-            if(AiLooksLikeContextOverflow(err) && opt.promptFile.empty() && plan.profile == "full" &&
-               opt.profile == "auto") {
-                fprintf(stderr, "[ai] the server rejected the request as too large; using the compact prompt\n");
-                opt.profile = "compact";
+            if(AiLooksLikeContextOverflow(err) && opt.promptFile.empty() && optIn.profile == "auto" &&
+               (plan.profile == "full" || plan.profile == "compact")) {
+                const char *next = plan.profile == "full" ? "compact" : "micro";
+                fprintf(stderr, "[ai] the server rejected the request as too large; using the %s prompt\n", next);
+                opt.profile = next;
                 AiPlan p2; std::string e2;
                 if(!AiPlanMessages(opt, prompt, current, nullptr, &p2, &e2)) return fail(e2);
                 plan = p2; opt.maxOutputTokens = plan.outputTokens;
@@ -2687,11 +2701,18 @@ bool AiRunPlanned(const std::string &prompt, const AiOptions &optIn, const std::
     std::vector<AiChatMessage> msgs = {
         {"system", PLANNER_PROMPT},
         {"user", "request: " + prompt + "\nexisting_part: " + (existing.empty() ? std::string("none") : existing)}};
-    int need = MessageTokens(msgs) + 1200;
+    const int planOut = opt.contextTokens > 0 ? std::max(256, std::min(1200, opt.contextTokens / 3)) : 1200;
+    int need = MessageTokens(msgs) + planOut;
+    if(opt.contextTokens > 0 && need > opt.contextTokens && !existing.empty()) {
+        // Compaction: plan without a look at the existing part.
+        msgs[1].content = "request: " + prompt + "\nexisting_part: (left out, it does not fit)";
+        fprintf(stderr, "[ai] the planner request is too big; planning without the existing part\n");
+        need = MessageTokens(msgs) + planOut;
+    }
     if(opt.contextTokens > 0 && need > opt.contextTokens)
         return fail(ssprintf("The planner request needs about %d tokens but the context window is %d (--context).", need, opt.contextTokens));
     std::vector<std::string> steps;
-    AiOptions po = opt; po.maxOutputTokens = 1200; po.schemaJson = STEPS_SCHEMA;
+    AiOptions po = opt; po.maxOutputTokens = planOut; po.schemaJson = STEPS_SCHEMA;
     std::string lastErr;
     for(int attempt = 0; attempt <= opt.retries && steps.empty(); attempt++) {
         std::string reply, err;
@@ -2837,8 +2858,8 @@ bool AiCommand(const std::vector<std::string> &args) {
     };
     if(!fromJson.empty()) return finish(AiRunFromJsonFile(fromJson, out, editFile));
     if(prompt.empty()) { fprintf(stderr, "ai-sketch: --prompt \"<description>\" is required.\n"); return false; }
-    if(opt.profile != "auto" && opt.profile != "full" && opt.profile != "compact") {
-        fprintf(stderr, "ai-sketch: --prompt-profile must be auto, full or compact.\n"); return false;
+    if(opt.profile != "auto" && opt.profile != "full" && opt.profile != "compact" && opt.profile != "micro") {
+        fprintf(stderr, "ai-sketch: --prompt-profile must be auto, full, compact or micro.\n"); return false;
     }
     if(opt.api != "ollama" && opt.api != "openai") {
         fprintf(stderr, "ai-sketch: --api must be 'ollama' or 'openai'.\n"); return false;
@@ -2982,7 +3003,7 @@ static int MessageTokens(const std::vector<AiChatMessage> &m) {
 // sketch that was sent (plus what the change adds).
 static int OutputReserve(const AiOptions &opt, const std::string &currentSketch) {
     int ctx = std::max(opt.contextTokens, 512);
-    int r = std::max(512, std::min(6000, ctx / 3));
+    int r = std::max(256, std::min(6000, ctx / 3));
     if(!currentSketch.empty()) r = std::max(r, (int)(AiEstimateTokens(currentSketch) * 1.3) + 256);
     return r;
 }
@@ -3022,23 +3043,24 @@ static std::string SelectExamples(const std::string &system, const std::string &
     return out;
 }
 
+// Review text without the ASCII views (size and volume only), for very small context windows.
+static std::string ShortReview(const std::string &r) {
+    size_t p = r.find("top view");
+    if(p == std::string::npos) return r;
+    std::string h = r.substr(0, p);
+    while(!h.empty() && (h.back() == '\n' || h.back() == ' ')) h.pop_back();
+    return h + "\n(the views are left out: small context window)";
+}
+
 bool AiPlanMessages(const AiOptions &opt, const std::string &description,
                     const std::string &currentSketch, const AiPrompt *prompt, AiPlan *out,
                     std::string *err) {
-    std::string sketchSent = currentSketch;
-    bool outlined = false;
-    if(!currentSketch.empty() && opt.outline != "off") {
-        bool want = opt.outline == "on" ||
-                    (opt.contextTokens > 0 && AiEstimateTokens(currentSketch) > opt.contextTokens * 3 / 10);
-        if(want) {
-            std::string o = BuildOutline(currentSketch, opt);
-            if(!o.empty()) { sketchSent = o; outlined = true; }
-        }
-    }
     struct Cand { const char *name; std::string system; };
     std::vector<Cand> cands;
     if(prompt && !prompt->system.empty()) {
         cands.push_back({"custom", prompt->system});
+    } else if(opt.profile == "micro") {
+        cands.push_back({"micro", SYSTEM_PROMPT_MICRO});
     } else {
         if(opt.profile != "compact") {
             // All examples first; only when they do not fit, keep the ones that match the request.
@@ -3047,47 +3069,92 @@ bool AiPlanMessages(const AiOptions &opt, const std::string &description,
                 cands.push_back({"full", SelectExamples(SYSTEM_PROMPT, description, !currentSketch.empty(), 2)});
         }
         if(opt.profile != "full")    cands.push_back({"compact", SYSTEM_PROMPT_COMPACT});
+        if(opt.profile == "auto")    cands.push_back({"micro", SYSTEM_PROMPT_MICRO});
     }
-    int ctx = opt.contextTokens, reserve = OutputReserve(opt, outlined ? std::string() : currentSketch), needed = 0;
-    for(const Cand &c : cands) {
-        std::vector<AiChatMessage> m = BuildMessages(c.system, prompt, description, sketchSent, opt.editorState, opt.reviewText);
-        int tok = MessageTokens(m);
-        needed = std::max(needed, tok + reserve);
-        if(ctx <= 0 || tok + reserve <= ctx) {
-            out->msgs = m;
-            out->profile = c.name;
-            out->promptTokens = tok;
-            out->outputTokens = reserve;
-            out->note = ssprintf("prompt '%s': about %d tokens, up to %d for the answer (context %d)%s",
-                                 c.name, tok, reserve, ctx, outlined ? ", outline of the part sent" : "");
-            return true;
+    const int ctx = opt.contextTokens;
+
+    // Context compaction: when nothing fits, the request is made smaller step by step. Less important
+    // things go first: the editor state, then the views of the review, then the full sketch (replaced
+    // by an outline of the bodies), then the extra detail bodies. Each level is tried with every
+    // prompt, from the richest to the smallest.
+    struct Level { bool state, shortReview, outline, noDetail; const char *what; };
+    const bool canOutline = !currentSketch.empty() && opt.outline != "off";
+    const int outlineShare = (ctx > 0 && ctx < 3000) ? 15 : 30;      // percent of the window
+    const bool autoOutline = canOutline &&
+        (opt.outline == "on" || (ctx > 0 && AiEstimateTokens(currentSketch) * 100 > ctx * outlineShare));
+    std::vector<Level> levels = {{true, false, autoOutline, false, ""}};
+    if(!opt.editorState.empty())
+        levels.push_back({false, false, autoOutline, false, "editor state left out"});
+    if(!opt.reviewText.empty())
+        levels.push_back({false, true, autoOutline, false, "review views left out"});
+    if(canOutline && !autoOutline)
+        levels.push_back({false, !opt.reviewText.empty(), true, false, "outline instead of the full sketch"});
+    if(canOutline && !opt.detail.empty())
+        levels.push_back({false, !opt.reviewText.empty(), true, true, "no detail bodies"});
+
+    int smallest = 1 << 30;
+    for(const Level &lv : levels) {
+        std::string sketchSent = currentSketch;
+        bool outlined = false;
+        if(lv.outline) {
+            AiOptions o2 = opt;
+            if(lv.noDetail) { o2.detail.clear(); o2.editorState.clear(); }
+            else if(!lv.state) o2.editorState.clear();
+            std::string o = BuildOutline(currentSketch, o2);
+            if(!o.empty()) { sketchSent = o; outlined = true; }
+        }
+        const int reserve = OutputReserve(opt, outlined ? std::string() : currentSketch);
+        const std::string state = lv.state ? opt.editorState : std::string();
+        const std::string review = lv.shortReview ? ShortReview(opt.reviewText) : opt.reviewText;
+        for(const Cand &c : cands) {
+            std::vector<AiChatMessage> m = BuildMessages(c.system, prompt, description, sketchSent, state, review);
+            int tok = MessageTokens(m);
+            smallest = std::min(smallest, tok + reserve);
+            if(ctx <= 0 || tok + reserve <= ctx) {
+                out->msgs = m;
+                out->profile = c.name;
+                out->promptTokens = tok;
+                out->outputTokens = reserve;
+                std::string how;
+                if(lv.what[0]) how = std::string(", compacted: ") + lv.what;
+                else if(outlined) how = ", outline of the part sent";
+                out->note = ssprintf("prompt '%s': about %d tokens, up to %d for the answer (context %d)%s",
+                                     c.name, tok, reserve, ctx, how.c_str());
+                return true;
+            }
         }
     }
-    // Report the smallest requirement, not the largest.
-    int smallest = 1 << 30;
-    for(const Cand &c : cands)
-        smallest = std::min(smallest, MessageTokens(BuildMessages(c.system, prompt, description,
-                                                                  sketchSent, opt.editorState, opt.reviewText)) + reserve);
     *err = ssprintf("The request needs about %d tokens (prompt, %s and room for the answer) but the "
                     "context window is %d. Use a model/setting with a larger context (--context), "
                     "a shorter description%s.", smallest,
                     currentSketch.empty() ? "description" : "the current sketch", ctx,
                     currentSketch.empty() ? "" : ", or a smaller sketch");
-    (void)needed;
     return false;
 }
 
 void AiAddCorrection(std::vector<AiChatMessage> *msgs, size_t keep, const std::string &reply,
                      const std::string &report, const AiOptions &opt) {
+    // Only the newest rejected answer is kept (older rounds are dropped), and it is shrunk to what
+    // the context window leaves: the report first, then the echo of the answer itself.
     if(msgs->size() > keep) msgs->resize(keep);
-    std::string rep = report.size() > 900 ? report.substr(0, 900) + " ..." : report;
-    // Echo the rejected answer only if it still fits next to the answer that is asked for.
+    const int ctx = opt.contextTokens;
+    size_t cap = 900;
+    if(ctx > 0) cap = std::min<size_t>(900, std::max<size_t>(160, (size_t)ctx / 5));
+    std::string rep = report.size() > cap ? report.substr(0, cap) + " ..." : report;
+    const int outRoom = std::max(256, opt.maxOutputTokens);
     int used = MessageTokens(*msgs) + AiEstimateTokens(rep) + 40;
-    int room = opt.contextTokens - used - std::max(512, opt.maxOutputTokens);
-    bool echo = opt.contextTokens <= 0 || AiEstimateTokens(reply) < room;
+    int room = ctx - used - outRoom;
+    bool echo = ctx <= 0 || AiEstimateTokens(reply) < room;
     msgs->push_back({"assistant", echo ? reply : std::string("(previous answer omitted, it was too long)")});
     msgs->push_back({"user", "The previous answer was rejected:\n" + rep +
                              "\nReturn the corrected JSON answer only."});
+    // Still too big (tiny window): shorten the report once more, to the first line.
+    if(ctx > 0 && MessageTokens(*msgs) + outRoom > ctx) {
+        size_t nl = rep.find('\n');
+        std::string one = (nl == std::string::npos ? rep : rep.substr(0, nl));
+        if(one.size() > 120) one = one.substr(0, 120) + " ...";
+        msgs->back().content = "The previous answer was rejected:\n" + one + "\nReturn the corrected JSON answer only.";
+    }
 }
 
 bool AiLoadPrompt(const std::string &path, AiPrompt *out, std::string *err) {

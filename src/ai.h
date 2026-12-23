@@ -34,7 +34,7 @@ struct AiOptions {
 
     // Small models: the whole conversation (prompt + request + answer) must fit the context window.
     int         contextTokens = 8192;   // context window of the model (--context)
-    std::string profile = "auto";       // built-in prompt: "auto" (largest that fits), "full" or "compact"
+    std::string profile = "auto";       // built-in prompt: "auto" (largest that fits), "full", "compact" or "micro"
     int         maxOutputTokens = 0;    // 0 = leave to the server; set from the plan
     // Many clients, one server: at most this many requests in flight across all processes
     // that use the same endpoint (0 = no limit).
@@ -111,7 +111,7 @@ struct AiChatMessage { std::string role, content; };
 // A conversation sized for the model's context window. See AiPlanMessages.
 struct AiPlan {
     std::vector<AiChatMessage> msgs;
-    std::string profile;        // "full", "compact" or "custom" (prompt file)
+    std::string profile;        // "full", "compact", "micro" or "custom" (prompt file)
     int promptTokens = 0;       // estimate for everything sent
     int outputTokens = 0;       // room left for the answer, also sent to the server as the limit
     std::string note;           // one line for the user

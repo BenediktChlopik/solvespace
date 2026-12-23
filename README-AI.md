@@ -70,7 +70,7 @@ solvespace-cli ai-sketch --edit plate.slvs --print-sketch           # current sk
 | `--endpoint`, `--api ollama\|openai`, `--model`, `--api-key` | server; plain `http://` only |
 | `--temperature`, `--retries <n>` | sampling; correction rounds |
 | `--timeout`, `--http-retries <n>`, `--retry-delay <ms>` | HTTP error codes are retried forever by default |
-| `--context <tokens>`, `--prompt-profile auto\|full\|compact` | small context windows (default 8192) |
+| `--context <tokens>`, `--prompt-profile auto\|full\|compact\|micro` | small context windows (default 8192) |
 | `--max-parallel <n>` | max requests in flight per endpoint across all processes |
 | `--outline auto\|on\|off`, `--detail 0,2` | big parts: send a short outline, full JSON only of these bodies (and the selected ones) |
 | `--review <n>`, `--vision on\|off` | the model looks at its result up to n times (default 0 in the CLI, 2 in the GUI); with `--vision on` it also gets a picture |
@@ -148,11 +148,21 @@ published numbers.
 ## Behaviour with servers
 
 * **Errors:** any HTTP error code is retried with growing pauses (1 s to 30 s, +-25 % jitter,
-  `Retry-After` honoured). "Context too long" is the exception: the client switches once to
-  the compact prompt instead.
-* **Small contexts:** the client estimates tokens, picks the full prompt or a compact one
-  (~3.5k characters), reserves room for the answer (`max_tokens`, `num_predict`, `num_ctx`),
-  keeps only one correction round, and refuses locally when sketch and prompt cannot fit.
+  `Retry-After` honoured). "Context too long" is the exception: the client switches to a
+  smaller prompt instead.
+* **Small contexts (context compaction):** the client estimates tokens and picks the richest prompt
+  that fits: full (4 examples), full with the 2 matching examples, compact (~5k characters) and
+  micro (~1.7k characters, about 450 tokens, for windows from ~1000 tokens). It reserves room for the
+  answer (`max_tokens`, `num_predict`, `num_ctx`). When even that does not fit, the request is
+  shrunk step by step: editor state left out, the review keeps only its size line (no views), the
+  sketch is replaced by an outline of the bodies (answer: patch), then the extra detail bodies
+  go; each step is tried with every prompt, and the status line says what was dropped
+  (`compacted: ...`). Correction rounds keep only the newest rejected answer, shortened to what
+  is left (the answer is not echoed when there is no room). A server that still rejects the
+  request as too large gets the next smaller prompt (full -> compact -> micro). In the GUI chat
+  the earlier requests go along only on windows of 3000+ tokens (one short entry below 8000).
+  The planner (`--plan`) plans without the existing part when that does not fit. Only when
+  nothing fits is the request refused locally.
 * **Many agents:** `--max-parallel` uses file locks so many `solvespace-cli` processes do not
   overload one small model.
 * **Custom prompt:** `--prompt-file` takes `{"system": "...", "demos": [...]}`.
@@ -160,7 +170,7 @@ published numbers.
 ## Tests
 
 ```sh
-python3 test/ai/run_tests.py build/bin/solvespace-cli             # 128 tests, no model needed
+python3 test/ai/run_tests.py build/bin/solvespace-cli             # 138 tests, no model needed
 python3 test/ai/check_prompt_examples.py build/bin/solvespace-cli # prompt examples really build
 python3 test/ai/fake_llm.py --port 11500 --reply good.json        # fake model for the GUI
 ```

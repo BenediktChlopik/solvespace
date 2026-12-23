@@ -455,7 +455,7 @@ class TestSmallContextAndManyAgents(Work):
 
     def test_nothing_fits_asks_no_server(self):
         self.srv = FakeLLM([PLATE])
-        r = self.chat(["--context", "700"])
+        r = self.chat(["--context", "400"])
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("context window", r.err)
         self.assertEqual(self.srv.requests, [])
@@ -520,7 +520,7 @@ class TestSmallContextAndManyAgents(Work):
         ex = EXAMPLES["edit_wider"]
         self.build(None, "base", text=ex["current_sketch"])
         self.srv = FakeLLM([ex["sketch_json"]])
-        r = self.llm(edit=self.f("base.slvs"), extra=["--context", "1200"])
+        r = self.llm(edit=self.f("base.slvs"), extra=["--context", "450"])
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("current sketch", r.err)
         self.assertEqual(self.srv.requests, [])
@@ -1233,6 +1233,91 @@ class TestReview(Work):
         self.assertEqual(len(self.srv.requests), 3)
 
 
+class TestCompaction(Work):
+    """Very small context windows: micro prompt, step-by-step shrinking of the request."""
+    def body(self, plane="XY", *a, **k):
+        return TestPlanesAndBodies.body(self, plane, *a, **k)
+
+    def sent_tokens(self, i=0):
+        return sum(len(m["content"]) for m in self.srv.requests[i]["messages"]) / 3.0
+
+    def test_micro_prompt_example_builds(self):
+        self.srv = FakeLLM([PLATE])
+        r = self.llm(extra=["--prompt-profile", "micro"]); self.assertEqual(r.returncode, 0, r.err)
+        system = self.srv.requests[0]["messages"][0]["content"]
+        self.assertLess(len(system), 2000)
+        ex = system.strip().splitlines()[-1]
+        r, rep = self.build(None, "micro", text=ex)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(rep["bbox"], [80, 50, 5])
+        self.assertEqual(rep["dof"], 0)
+
+    def test_micro_on_a_1k_window(self):
+        for ctx in ("2048", "1400", "1024"):
+            self.srv = FakeLLM([PLATE], max_context=int(ctx))      # the server enforces the window
+            r = self.llm(extra=["--context", ctx]); self.assertEqual(r.returncode, 0, ctx + r.err)
+            self.assertIn("prompt 'micro'", r.err)
+            self.assertLessEqual(self.sent_tokens(), int(ctx))
+            self.srv.close()
+
+    def test_bigger_windows_keep_the_richer_prompt(self):
+        self.srv = FakeLLM([PLATE]); r = self.llm(extra=["--context", "4096"])
+        self.assertIn("prompt 'compact'", r.err)
+
+    def test_auto_switches_to_micro_when_the_server_says_too_large(self):
+        self.srv = FakeLLM([PLATE], max_context=1300)               # the client believes in much more
+        r = self.llm(extra=["--context", "100000", "--retry-delay", "10"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertIn("micro prompt", r.err)
+
+    def test_corrections_stay_inside_a_tiny_window(self):
+        self.srv = FakeLLM(['{"entities":[{"id":"R1"', PLATE], max_context=1100)
+        r = self.llm(extra=["--context", "1024"], retries=2); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 2)
+        self.assertIn("rejected", self.srv.requests[1]["messages"][-1]["content"])
+        self.assertLessEqual(self.sent_tokens(1), 1100)
+
+    def test_old_rejections_are_dropped(self):
+        self.srv = FakeLLM(["nope", "still nope", "again nope", PLATE])
+        r = self.llm(extra=["--context", "2048"], retries=3); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests[3]["messages"]), len(self.srv.requests[1]["messages"]))
+
+    def test_big_part_becomes_an_outline_on_a_small_window(self):
+        b = self.body("XY", 0, 5, 40, 30, "A"); leg = self.body("XY", 5, 20, 6, 6, "G"); leg["repeat"] = {"count": 14, "offset": 20}
+        r, rep = self.build({"bodies": [b, leg]}, name="big"); self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.srv = FakeLLM([json.dumps({"patch": [{"op": "set", "index": 1, "path": "extrude.depth", "value": 9}]})], max_context=2048)
+        r = self.llm(edit=self.f("big.slvs"), extra=["--context", "2048"], prompt="make the legs thicker")
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertIn('"outline":true', self.srv.requests[0]["messages"][-1]["content"])
+
+    def test_outline_replaces_a_sketch_that_fits_nothing_else(self):
+        # 6 bodies: the full JSON is small enough for 3000 tokens, but not next to a 2048 window
+        b = self.body("XY", 0, 5, 40, 30, "A")
+        r, rep = self.build({"bodies": [b] + [self.body("XY", 5 + 6 * i, 5, 6, 6, "G%d" % i) for i in range(6)]}, name="six")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.srv = FakeLLM([json.dumps({"patch": [{"op": "remove_body", "index": 6}]})], max_context=1500)
+        r = self.llm(edit=self.f("six.slvs"), extra=["--context", "1500"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertLessEqual(self.sent_tokens(), 1500)
+
+    def test_review_loses_its_views_before_the_request_fails(self):
+        self.srv = FakeLLM([json.dumps(self.body(w=60, h=50)), json.dumps({"satisfied": True})], max_context=1200)
+        r = self.llm(extra=["--review", "1", "--context", "1200"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 2)
+        u = self.srv.requests[1]["messages"][-1]["content"]
+        self.assertIn("x 0..60, y 0..50, z 0..5", u)                 # the size line always stays
+        self.assertIn("views are left out", u); self.assertNotIn("top view", u)
+        self.assertLessEqual(self.sent_tokens(1), 1200)
+        self.assertIn("review views left out", r.err)
+
+    def test_planner_shrinks_to_a_small_window(self):
+        top = self.body("XY", 100, 10, 80, 50, "T")
+        self.srv = FakeLLM([json.dumps({"steps": ["Add a top 80x50x10 at z=100..110"]}), json.dumps(top)], max_context=2048)
+        r = self.llm(extra=["--plan", "--context", "2048"], prompt="a small table")
+        self.assertEqual(r.returncode, 0, r.err)
+
+
 class TestEditorState(Work):
     STATE = '{"selected":["L2"],"view":{"name":"front","screen_right":"+X","screen_up":"+Z"}}'
 
@@ -1268,6 +1353,12 @@ class TestEditorState(Work):
         self.srv = FakeLLM([PLATE])
         big = '{"selected":[' + ",".join('"L%d"' % i for i in range(300)) + ']}'
         r = self.llm(extra=["--editor-state", big, "--context", "2000"])
+        self.assertEqual(r.returncode, 0, r.err)                   # the state is left out, not the request
+        self.assertIn("editor state left out", r.err)
+        self.assertNotIn("editor_state", self.srv.requests[0]["messages"][-1]["content"])
+        # nothing fits even without it
+        self.srv.close(); self.srv = FakeLLM([PLATE])
+        r = self.llm(extra=["--editor-state", big, "--context", "400"])
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.srv.requests, [])
 

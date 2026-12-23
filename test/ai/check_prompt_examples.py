@@ -11,6 +11,7 @@ import json, os, re, subprocess, sys, tempfile
 cli = sys.argv[1]
 src = open(os.path.join(os.path.dirname(__file__), "..", "..", "src", "ai.cpp")).read()
 prompts = re.findall(r'R"PROMPT\((.*?)\)PROMPT"', src, re.S)
+prompts = [x for x in prompts if "\nEXAMPLE 1" in x]      # the micro prompt is checked by the test suite
 assert len(prompts) == 2, "expected the full and the compact prompt"
 examples = []
 for prompt in prompts:

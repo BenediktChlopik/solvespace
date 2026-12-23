@@ -129,9 +129,14 @@ std::string WithHistory(const std::string &text) {
     // the entry just added is the current message
     if(!prev.empty()) prev.pop_back();
     if(prev.empty()) return text;
+    // Context compaction: the smaller the window, the less of the chat goes along.
+    const int ctx = G.opt.contextTokens;
+    size_t keepN = 2, width = 80;
+    if(ctx > 0 && ctx < 3000) return text;                  // no room for history
+    if(ctx > 0 && ctx < 8000) { keepN = 1; width = 60; }
     std::string h;
-    for(size_t i = prev.size() > 2 ? prev.size() - 2 : 0; i < prev.size(); i++) {
-        std::string p = prev[i].substr(0, 80);
+    for(size_t i = prev.size() > keepN ? prev.size() - keepN : 0; i < prev.size(); i++) {
+        std::string p = prev[i].substr(0, width);
         for(char &c : p) if(c == '\n') c = ' ';
         h += (h.empty() ? "" : "; ") + p;
     }
@@ -230,8 +235,9 @@ void AiGuiPoll() {
 
     if(!job->ok) {
         // The server found the request too large for the model: retry once with the compact prompt.
-        if(AiLooksLikeContextOverflow(job->err) && G.plan.profile == "full" && !G.havePromptData) {
-            AiOptions o = G.opt; o.profile = "compact";
+        if(AiLooksLikeContextOverflow(job->err) && !G.havePromptData && G.opt.profile == "auto" &&
+           (G.plan.profile == "full" || G.plan.profile == "compact")) {
+            AiOptions o = G.opt; o.profile = (G.plan.profile == "full") ? "compact" : "micro";
             if(G.reviewing) { o.reviewing = true; o.reviewText = G.reviewText; }
             AiPlan p; std::string e;
             if(AiPlanMessages(o, G.sent, G.current, nullptr, &p, &e)) {
