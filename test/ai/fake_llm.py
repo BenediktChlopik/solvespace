@@ -105,6 +105,8 @@ class FakeLLM:
                 if outer.status != 200 and (outer.fail_first is None or outer._n <= outer.fail_first):
                     return self._send(outer.status, {"error": "fake server failure"})
                 text = outer.replies[i]
+                if callable(text):          # a reply may depend on the request (parallel tests)
+                    text = text(body)
                 path = self.path.rstrip("/")
                 if path == "/v1/chat/completions":
                     return self._send(200, {"id": "fake", "object": "chat.completion", "choices": [

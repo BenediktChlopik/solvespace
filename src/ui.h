@@ -376,6 +376,7 @@ public:
         AI_CONTEXT            = 907,
         AI_CHAT               = 908,
         AI_REVIEW             = 909,
+        AI_SAMPLES            = 910,
         // For TTF text
         TTF_TEXT              = 300,
         // For the step dimension screen

@@ -73,6 +73,7 @@ solvespace-cli ai-sketch --edit plate.slvs --print-sketch           # current sk
 | `--context <tokens>`, `--prompt-profile auto\|full\|compact\|micro` | small context windows (default 8192) |
 | `--max-parallel <n>` | max requests in flight per endpoint across all processes |
 | `--outline auto\|on\|off`, `--detail 0,2` | big parts: send a short outline, full JSON only of these bodies (and the selected ones) |
+| `--samples <n>`, `--parallel <n>`, `--parallel-steps on\|off` | for servers that answer many requests at once: n answers at the same time (best one wins), at most `--parallel` (default 8) in flight, plan steps asked at once (default on) |
 | `--review <n>`, `--vision on\|off` | the model looks at its result up to n times (default 0 in the CLI, 2 in the GUI); with `--vision on` it also gets a picture |
 | `--plan` | split a big request into steps (see "Complex parts with small models") |
 | `--schema on\|off` | force the answer into a JSON schema (Ollama `format`, OpenAI `json_schema`); GUI: "force JSON schema" |
@@ -126,6 +127,15 @@ The model never has to write a whole big part in one answer:
   must accept images) a rendered picture is sent as well, always the isometric view (CLI and GUI;
   the GUI renders it off-screen and leaves your own view alone). The model answers `{"satisfied": true}` or a correction (full JSON or patch).
   The loop ends when it is satisfied or after n rounds; a round that fails keeps the last good result.
+* **Parallel connections (`--samples n`):** the same request goes out n times at once (the first at the
+  normal temperature, the others a bit higher). Every answer is built; the best one wins (complete
+  before incomplete before failed, then arrival order), so one bad sample costs nothing. In the
+  review loop the samples vote: a majority of "satisfied" keeps the part, a good correction beats
+  a minority. With `--plan` all steps are asked at once (each as a stand-alone body, the plan has the
+  world coordinates), then built one after the other; a step whose answer does not build is asked
+  again the normal way on the part built so far (`--parallel-steps off` asks one by one). `--max-parallel`
+  is a different thing: it limits requests across processes for servers that cannot do this. The GUI
+  has "parallel answers" in the settings (default 1).
 * **Schema:** `--schema on` makes the server constrain the output to the JSON structure (keys, types,
   operation names). Servers that answer 400/422 are retried once without it.
 * **Examples:** the built-in prompt keeps all examples as long as they fit; with less room only the ones that match the request.
@@ -170,7 +180,7 @@ published numbers.
 ## Tests
 
 ```sh
-python3 test/ai/run_tests.py build/bin/solvespace-cli             # 138 tests, no model needed
+python3 test/ai/run_tests.py build/bin/solvespace-cli             # 150 tests, no model needed
 python3 test/ai/check_prompt_examples.py build/bin/solvespace-cli # prompt examples really build
 python3 test/ai/fake_llm.py --port 11500 --reply good.json        # fake model for the GUI
 ```

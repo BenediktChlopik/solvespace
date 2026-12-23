@@ -1050,7 +1050,7 @@ class TestPlanner(Work):
         leg = self.body("XY", 0, 101, 10, 10, "L")
         self.srv = FakeLLM([self.plan(["Add a top 80x50x10 at z=100..110", "Add a leg 10x10 from z=0..101"]),
                             json.dumps(top), json.dumps({"patch": [{"op": "add_body", "body": leg}]})])
-        r = self.llm(extra=["--plan"], prompt="a small table")
+        r = self.llm(extra=["--plan", "--parallel-steps", "off"], prompt="a small table")
         self.assertEqual(r.returncode, 0, r.err)
         self.assertEqual(len(self.srv.requests), 3)
         self.assertIn("a small table", self.srv.requests[0]["messages"][-1]["content"])
@@ -1316,6 +1316,125 @@ class TestCompaction(Work):
         self.srv = FakeLLM([json.dumps({"steps": ["Add a top 80x50x10 at z=100..110"]}), json.dumps(top)], max_context=2048)
         r = self.llm(extra=["--plan", "--context", "2048"], prompt="a small table")
         self.assertEqual(r.returncode, 0, r.err)
+
+
+class TestParallel(Work):
+    """A server that answers many connections at once: --samples, voting, parallel plan steps."""
+    SOFT = json.dumps({"entities": [{"id": "R1", "type": "rectangle", "p1": [0, 0], "p2": [80, 50]}], "extrude": {"depth": 5}})
+
+    def body(self, plane="XY", *a, **k):
+        return TestPlanesAndBodies.body(self, plane, *a, **k)
+
+    def last(self, req):
+        c = req["messages"][-1]["content"]
+        return c if isinstance(c, str) else "".join(p.get("text", "") for p in c)
+
+    def test_samples_are_asked_at_once(self):
+        self.srv = FakeLLM(["not json", PLATE, PLATE], delay=0.4)
+        r = self.llm(extra=["--samples", "3"]); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 3)
+        self.assertEqual(self.srv.max_inflight, 3)
+        self.assertEqual(self.report()["bbox"], [80, 50, 5])
+        self.assertIn("2 answers built ok", r.err)
+
+    def test_samples_use_different_temperatures(self):
+        self.srv = FakeLLM([PLATE])
+        self.llm(extra=["--samples", "4", "--temperature", "0.1"])
+        temps = sorted(set(q["temperature"] for q in self.srv.requests))
+        self.assertGreaterEqual(len(temps), 3)
+        self.assertEqual(temps[0], 0.1)
+
+    def test_best_answer_wins(self):
+        self.srv = FakeLLM([self.SOFT, PLATE, self.SOFT])
+        r = self.llm(extra=["--samples", "3", "--retries", "0"]); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(self.report()["status"], "ok")
+        self.assertEqual(self.report()["dof"], 0)
+
+    def test_all_wrong_then_corrected_round(self):
+        self.srv = FakeLLM(["x", "y", "z", PLATE, PLATE, PLATE])
+        r = self.llm(extra=["--samples", "3"], retries=1); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 6)
+        self.assertIn("rejected", self.last(self.srv.requests[3]))
+
+    def test_parallel_limit(self):
+        self.srv = FakeLLM([PLATE], delay=0.2)
+        r = self.llm(extra=["--samples", "4", "--parallel", "1"]); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(self.srv.max_inflight, 1)
+
+    def test_a_failing_sample_does_not_fail_the_run(self):
+        self.srv = FakeLLM([PLATE], status=500, fail_first=1)
+        r = self.llm(extra=["--samples", "3", "--http-retries", "0"]); self.assertEqual(r.returncode, 0, r.err)
+
+    def test_review_samples_vote(self):
+        import threading
+        lock, n = threading.Lock(), [0]
+        sat = json.dumps({"satisfied": True}); other = json.dumps(self.body(w=60, h=50))
+        def reply(req):
+            if "review:" not in self.last(req):
+                return PLATE
+            with lock:
+                n[0] += 1
+                return [sat, sat, other][(n[0] - 1) % 3]
+        self.srv = FakeLLM([reply])
+        r = self.llm(extra=["--samples", "3", "--review", "1"]); self.assertEqual(r.returncode, 0, r.err)
+        self.assertIn("satisfied", r.err)
+        self.assertEqual(self.report()["bbox"][0], 80)         # two against one: the part stays
+
+    def test_review_minority_satisfied_loses_to_a_good_correction(self):
+        import threading
+        lock, n = threading.Lock(), [0]
+        sat = json.dumps({"satisfied": True}); other = json.dumps(self.body(w=60, h=50))
+        def reply(req):
+            if "review:" not in self.last(req):
+                return PLATE
+            with lock:
+                n[0] += 1
+                return [sat, other, "garbage"][(n[0] - 1) % 3]
+        self.srv = FakeLLM([reply])
+        r = self.llm(extra=["--samples", "3", "--review", "1"]); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(self.report()["bbox"][0], 60)
+
+    def plan_server(self, bad_leg=False, delay=0.0):
+        top = self.body("XY", 100, 10, 80, 50, "T"); leg = self.body("XY", 0, 101, 10, 10, "L")
+        steps = ["Add a top 80x50x10 at z=100..110", "Add a leg 10x10 from z=0..101"]
+        state = {"leg_asked": 0}
+        def reply(req):
+            u = self.last(req)
+            allm = " ".join(m["content"] for m in req["messages"] if m["role"] != "system" and isinstance(m["content"], str))
+            if "request:" in u and "existing_part" in u: return json.dumps({"steps": steps})
+            if "Step: Add a top" in u: return json.dumps(top)
+            if "Add a leg" in allm:
+                state["leg_asked"] += 1
+                if bad_leg and state["leg_asked"] == 1: return "no json at all"
+                return json.dumps(leg) if "current_sketch: none" in allm else json.dumps({"patch": [{"op": "add_body", "body": leg}]})
+            return json.dumps(top)       # sequential step 1
+        self.srv = FakeLLM([reply], delay=delay)
+
+    def test_steps_are_asked_at_once_and_built_in_order(self):
+        self.plan_server(delay=0.4)
+        r = self.llm(extra=["--plan"], prompt="a small table"); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 3)              # plan + 2 steps, nothing asked twice
+        self.assertGreaterEqual(self.srv.max_inflight, 2)
+        self.assertAlmostEqual(self.report()["bbox"][2], 110, delta=0.01)
+        self.assertEqual(len(json.loads(self.sketch_of(self.f("o.slvs")))["bodies"]), 2)
+        self.assertIn("using the answer that was asked for in parallel", r.err)
+
+    def test_steps_one_by_one_when_off(self):
+        self.plan_server()
+        r = self.llm(extra=["--plan", "--parallel-steps", "off"], prompt="a small table"); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(self.srv.max_inflight, 1)
+        self.assertNotIn("asked for in parallel", r.err)
+        self.assertAlmostEqual(self.report()["bbox"][2], 110, delta=0.01)
+
+    def test_bad_parallel_step_is_asked_again_on_the_part(self):
+        self.plan_server(bad_leg=True)
+        r = self.llm(extra=["--plan"], prompt="a small table", retries=2); self.assertEqual(r.returncode, 0, r.err)
+        self.assertAlmostEqual(self.report()["bbox"][2], 110, delta=0.01)
+        self.assertEqual(len(self.srv.requests), 4)              # plan, 2 steps, 1 corrected step
+        self.assertIn("current_sketch: {", self.srv.requests[3]["messages"][-3]["content"])   # asked on the part so far
+
+    def test_bad_flag_values(self):
+        self.assertNotEqual(ai(["-p", "x", "-o", "y", "--parallel-steps", "maybe"]).returncode, 0)
 
 
 class TestEditorState(Work):

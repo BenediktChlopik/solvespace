@@ -34,6 +34,7 @@ struct Job {
     std::vector<AiChatMessage> msgs;
     bool ok = false;
     std::string reply, err;
+    std::vector<std::string> replies;   // several answers at once (opt.samples > 1)
     std::vector<std::string> models;
 };
 
@@ -73,7 +74,7 @@ AiGuiState G;
 const char *KEY_ENDPOINT = "AiEndpoint", *KEY_API = "AiApi", *KEY_MODEL = "AiModel",
            *KEY_KEY = "AiApiKey", *KEY_TEMP = "AiTemperature", *KEY_RETRIES = "AiRetries",
            *KEY_PROMPT = "AiPrompt", *KEY_EDITMODE = "AiEditMode",
-           *KEY_PROMPTFILE = "AiPromptFile", *KEY_CONTEXT = "AiContext", *KEY_SCHEMA = "AiSchema", *KEY_REVIEW = "AiReview", *KEY_VISION = "AiVision";
+           *KEY_PROMPTFILE = "AiPromptFile", *KEY_CONTEXT = "AiContext", *KEY_SCHEMA = "AiSchema", *KEY_REVIEW = "AiReview", *KEY_VISION = "AiVision", *KEY_SAMPLES = "AiSamples";
 
 void Load() {
     if(G.loaded) return;
@@ -93,6 +94,7 @@ void Load() {
     G.opt.schema = s->ThawInt(KEY_SCHEMA, 0) != 0 ? "on" : "off";
     G.opt.review = (int)s->ThawInt(KEY_REVIEW, 2);
     G.opt.vision = s->ThawInt(KEY_VISION, 0) != 0 ? "on" : "off";
+    G.opt.samples = (int)std::min<uint32_t>(16, std::max<uint32_t>(1, s->ThawInt(KEY_SAMPLES, 1)));
     if(G.opt.api != "ollama") G.opt.api = "openai";
 }
 
@@ -111,6 +113,7 @@ void Save() {
     s->FreezeInt(KEY_SCHEMA, G.opt.schema == "on" ? 1 : 0);
     s->FreezeInt(KEY_REVIEW, (uint32_t)G.opt.review);
     s->FreezeInt(KEY_VISION, G.opt.vision == "on" ? 1 : 0);
+    s->FreezeInt(KEY_SAMPLES, (uint32_t)G.opt.samples);
 }
 
 bool Busy() { return G.job != nullptr; }
@@ -152,11 +155,21 @@ void StartJob(std::shared_ptr<Job> job) {
     G.job = job;
     std::thread([job]() {
         if(job->kind == Job::MODELS) job->ok = AiListModels(job->opt, &job->models, &job->err);
-        else job->ok = AiChat(job->opt, job->msgs, &job->reply, &job->err, &job->cancel,
-                              [job](const std::string &m) {
-                                  std::lock_guard<std::mutex> l(job->noteMutex);
-                                  job->note = m;
-                              });
+        else {
+            auto note = [job](const std::string &m) {
+                std::lock_guard<std::mutex> l(job->noteMutex);
+                job->note = m;
+            };
+            if(job->opt.samples > 1) {
+                // A server that serves many connections at once: several answers, the best one is used.
+                int got = AiChatMany(job->opt, job->msgs, job->opt.samples, &job->replies, &job->err, &job->cancel, note);
+                job->ok = got > 0;
+                if(job->ok) for(const std::string &r : job->replies) if(!r.empty()) { job->reply = r; break; }
+            } else {
+                job->ok = AiChat(job->opt, job->msgs, &job->reply, &job->err, &job->cancel, note);
+                if(job->ok) job->replies = {job->reply};
+            }
+        }
         job->done = true;
     }).detach();
     if(!G.timer) {
@@ -254,11 +267,18 @@ void AiGuiPoll() {
         Refresh();
         return;
     }
+    // The answers (one, or several asked at once): in a review the majority may be satisfied;
+    // otherwise they are tried in turn and the first one that builds completely wins.
+    std::vector<std::string> answers;
+    for(const std::string &x : job->replies) if(!x.empty()) answers.push_back(x);
+    if(answers.empty()) answers.push_back(job->reply);
     if(G.reviewing) {
-        std::string note;
-        if(AiIsSatisfied(job->reply, &note)) {
+        int sat = 0; std::string note;
+        for(const std::string &x : answers) { std::string n2; if(AiIsSatisfied(x, &n2)) { sat++; note = n2; } }
+        if(sat * 2 > (int)answers.size() || (sat > 0 && sat == (int)answers.size())) {
             G.reviewing = false;
             G.status = "satisfied" + (note.empty() ? std::string() : ": " + note);
+            if(answers.size() > 1) G.status += ssprintf(" (%d of %d answers)", sat, (int)answers.size());
             ChatAdd(false, "looked at the result: " + G.status);
             Refresh();
             return;
@@ -268,15 +288,42 @@ void AiGuiPoll() {
     // The current sketch is rewritten in place as one undo step; a hard failure restores the
     // document by itself. A review round always changes the document that was just built.
     const bool inPlace = G.editMode || G.reviewing;
-    int r = AiBuildDocument(job->reply, &report, &json, inPlace);
-    SS.GW.ClearSuper();
-    if(inPlace && r == 1 && G.attempt < Retries()) {
-        // Usable but incomplete, and another round is coming: take this attempt back.
-        SS.UndoUndo();
-        SS.UndoClearStack(&SS.redo);
-        SS.UndoEnableMenus();
+    int r = 2, best = -1, tried = 0, last = -1, lastR = 2;
+    std::string bestReport, bestReply;
+    for(size_t k = 0; k < answers.size(); k++) {
+        if(G.reviewing) { std::string n2; if(AiIsSatisfied(answers[k], &n2)) continue; }
+        std::string rep2, js2;
+        int rk = AiBuildDocument(answers[k], &rep2, &js2, inPlace);
+        SS.GW.ClearSuper();
+        tried++; last = (int)k; lastR = rk;
+        if(best < 0 || rk < r) { r = rk; best = (int)k; bestReport = rep2; bestReply = answers[k]; json = js2; }
+        if(rk == 0) break;
+        // Not complete: take it back and look at the next answer.
+        if(inPlace && rk == 1 && (k + 1 < answers.size() || G.attempt < Retries())) {
+            SS.UndoUndo();
+            SS.UndoClearStack(&SS.redo);
+            SS.UndoEnableMenus();
+            SS.GW.ClearSuper();
+        }
+    }
+    if(best < 0) {            // every answer was "satisfied" or empty: nothing to build
+        G.reviewing = false; G.status = "satisfied"; ChatAdd(false, "looked at the result: satisfied"); Refresh(); return;
+    }
+    report = bestReport;
+    if(answers.size() > 1) report = ssprintf("%d answers asked at once, answer %d used: ", (int)answers.size(), best + 1) + report;
+    // The best answer was an incomplete one and no more rounds are left: build it again and keep it.
+    if(r == 1 && G.attempt >= Retries() && best != last) {
+        if(inPlace && lastR == 1) {          // the last (worse) answer is still in the document
+            SS.UndoUndo();
+            SS.UndoClearStack(&SS.redo);
+            SS.UndoEnableMenus();
+            SS.GW.ClearSuper();
+        }
+        std::string rep3, js3;
+        AiBuildDocument(bestReply, &rep3, &js3, inPlace);
         SS.GW.ClearSuper();
     }
+    job->reply = bestReply;
     if(r == 0 || (r == 1 && G.attempt >= Retries())) {
         G.status = report;
         ChatAdd(false, std::string(G.reviewing ? "changed after looking: " : "") + report, r == 0);
@@ -318,6 +365,7 @@ void ScreenRetries(int, uint32_t)     { Edit(TextWindow::Edit::AI_RETRIES, sspri
 void ScreenPrompt(int, uint32_t)      { Edit(TextWindow::Edit::AI_PROMPT, G.prompt, 3); }
 
 void ScreenReview(int, uint32_t) { Edit(TextWindow::Edit::AI_REVIEW, ssprintf("%d", G.opt.review)); }
+void ScreenSamples(int, uint32_t) { Edit(TextWindow::Edit::AI_SAMPLES, ssprintf("%d", G.opt.samples)); }
 void ScreenToggleVision(int, uint32_t) {
     G.opt.vision = (G.opt.vision == "on") ? "off" : "on";
     Save();
@@ -529,6 +577,7 @@ void TextWindow::ShowAiAssistant() {
     Printf(false, "%Ft force JSON schema %Fd%s %Fl%Ll%f[switch]%E", G.opt.schema == "on" ? "on" : "off",
            &ScreenToggleSchema);
     Printf(false, "%Ft self-review rounds %Fd%d %Fl%Ll%f[change]%E", G.opt.review, &ScreenReview);
+    Printf(false, "%Ft parallel answers %Fd%d %Fl%Ll%f[change]%E", G.opt.samples, &ScreenSamples);
     Printf(false, "%Ft send picture to model %Fd%s %Fl%Ll%f[switch]%E", G.opt.vision == "on" ? "on" : "off",
            &ScreenToggleVision);
     Printf(false, "");
@@ -640,6 +689,7 @@ bool TextWindow::EditControlDoneForAi(const std::string &s) {
         case Edit::AI_CONTEXT:     G.opt.contextTokens = std::min(1000000, std::max(1024, atoi(s.c_str()))); break;
         case Edit::AI_RETRIES:     G.opt.retries = std::min(10, std::max(0, atoi(s.c_str()))); break;
         case Edit::AI_REVIEW:      G.opt.review = std::min(8, std::max(0, atoi(s.c_str()))); break;
+        case Edit::AI_SAMPLES:     G.opt.samples = std::min(16, std::max(1, atoi(s.c_str()))); break;
         case Edit::AI_PROMPT:      G.prompt = s; break;
         case Edit::AI_PROMPT_FILE: G.promptFile = s; break;
         case Edit::AI_CHAT:        Send(s); return true;

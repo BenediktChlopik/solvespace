@@ -498,6 +498,40 @@ bool LlmChat(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::string
     }
 }
 
+// Several requests at once, for servers that answer many connections in parallel. `jobs` holds one
+// message list per request; at most opt.parallel run at the same time. Answers that fail stay empty.
+// The first sample uses the normal temperature, the others a higher one so they differ.
+static int LlmChatMany(const AiOptions &opt, const std::vector<std::vector<ChatMsg>> &jobs, bool varyTemperature,
+                       std::vector<std::string> *replies, std::string *firstErr, const std::atomic<bool> *cancel,
+                       const std::function<void(const std::string &)> &note) {
+    const int n = (int)jobs.size();
+    replies->assign(n, std::string());
+    std::vector<std::string> errs(n);
+    std::atomic<int> next(0);
+    auto worker = [&]() {
+        for(;;) {
+            int i = next++;
+            if(i >= n) return;
+            AiOptions o = opt;
+            if(varyTemperature && i > 0) o.temperature = std::min(1.0, std::max(opt.temperature, 0.6) + 0.05 * (i - 1));
+            std::string r, e;
+            if(LlmChat(o, jobs[i], &r, &e, cancel, note)) (*replies)[i] = r;
+            else errs[i] = e;
+        }
+    };
+    int threads = std::max(1, std::min(n, opt.parallel));
+    std::vector<std::thread> pool;
+    for(int t = 1; t < threads; t++) pool.emplace_back(worker);
+    worker();
+    for(std::thread &t : pool) t.join();
+    int got = 0;
+    for(int i = 0; i < n; i++) {
+        if(!(*replies)[i].empty()) got++;
+        else if(firstErr->empty()) *firstErr = errs[i];
+    }
+    return got;
+}
+
 // Built-in system prompt. Every JSON example in it is checked in test/ai (see ai-sketch --from-json).
 const char *SYSTEM_PROMPT = R"PROMPT(You are the CAD assistant inside SolveSpace, a parametric CAD program. You turn a request into a 2D sketch on one of the coordinate planes (XY, XZ or YZ) and, optionally, an extrusion of it; parts made of several solids are a list of such bodies. SolveSpace's constraint solver computes the real geometry from your constraints; you never calculate the final shape yourself.
 
@@ -2562,6 +2596,27 @@ bool AiRunFromJsonFile(const std::string &jsonPath, const std::string &outPath,
 static bool g_reviewSatisfied = false;
 static std::string g_reviewNote;
 
+// An answer to a "build only this step" request is a whole sketch or a list of bodies. To add it
+// to an existing part it becomes a patch ("add_body" for every body).
+static std::string WrapAsPatch(const std::string &json) {
+    Json j; std::string e;
+    if(!JsonParser(json).Parse(&j, &e) || j.t != Json::OBJ || j.Get("patch")) return json;
+    Json ops; ops.t = Json::ARR;
+    auto addOp = [&](const Json &body) {
+        Json op; op.t = Json::OBJ;
+        JSet(&op, "op", JStr("add_body"));
+        JSet(&op, "body", body);
+        ops.a.push_back(op);
+    };
+    const Json *bodies = j.Get("bodies");
+    if(bodies && bodies->t == Json::ARR) { for(const Json &b : bodies->a) addOp(b); }
+    else if(j.Get("entities")) addOp(j);
+    else return json;
+    Json out; out.t = Json::OBJ;
+    JSet(&out, "patch", ops);
+    return JsonDump(out);
+}
+
 bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string &outPath,
            const std::string &editFile) {
     AiOptions opt = optIn;
@@ -2596,14 +2651,33 @@ bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string 
     std::string softJson;
 
     for(int attempt = 0; attempt <= opt.retries; attempt++) {
-        std::string reply, err, report;
-        fprintf(stderr, "[ai] asking %s (%s), attempt %d/%d ...\n", opt.model.c_str(),
-                opt.endpoint.c_str(), attempt + 1, opt.retries + 1);
+        std::string err;
         auto note = [](const std::string &m) { fprintf(stderr, "[ai] %s\n", m.c_str()); };
         std::vector<ChatMsg> cm;
         for(const AiChatMessage &m : msgs) cm.push_back({m.role, m.content});
-        if(!LlmChat(opt, cm, &reply, &err, nullptr, note)) {
-            // The server says the request does not fit: switch to the compact prompt once.
+
+        // Ask once, or many times at once (--samples): the answers are tried in turn.
+        std::vector<std::string> replies;
+        bool fromPrefetch = false;
+        if(attempt == 0 && !opt.prefetched.empty()) {
+            replies.push_back(opt.prefetched);
+            fromPrefetch = true;
+            fprintf(stderr, "[ai] using the answer that was asked for in parallel\n");
+        } else if(opt.samples > 1) {
+            fprintf(stderr, "[ai] asking %s (%s) %d times at once, attempt %d/%d ...\n", opt.model.c_str(),
+                    opt.endpoint.c_str(), opt.samples, attempt + 1, opt.retries + 1);
+            std::vector<std::vector<ChatMsg>> jobs(opt.samples, cm);
+            int got = LlmChatMany(opt, jobs, true, &replies, &err, nullptr, note);
+            fprintf(stderr, "[ai] %d of %d answers came back\n", got, opt.samples);
+            if(got == 0) replies.clear();
+        } else {
+            fprintf(stderr, "[ai] asking %s (%s), attempt %d/%d ...\n", opt.model.c_str(),
+                    opt.endpoint.c_str(), attempt + 1, opt.retries + 1);
+            std::string reply;
+            if(LlmChat(opt, cm, &reply, &err, nullptr, note)) replies.push_back(reply);
+        }
+        if(replies.empty()) {
+            // The server says the request does not fit: switch to a smaller prompt.
             if(AiLooksLikeContextOverflow(err) && opt.promptFile.empty() && optIn.profile == "auto" &&
                (plan.profile == "full" || plan.profile == "compact")) {
                 const char *next = plan.profile == "full" ? "compact" : "micro";
@@ -2622,26 +2696,71 @@ bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string 
             }
             return fail("LLM error: " + err);
         }
-        std::string json = ExtractJson(reply);
-        std::string unused;
+
+        // Review round: the samples vote ("satisfied" against corrections). A clear majority needs
+        // no building at all.
+        int satisfied = 0; std::string satNote;
+        const AiReport reportBefore = gLastReport;
         if(opt.reviewing) {
-            std::string note;
-            if(IsSatisfiedImpl(reply, &note)) {
-                g_reviewSatisfied = true; g_reviewNote = note;
-                fprintf(stderr, "[ai] review: satisfied%s%s\n", note.empty() ? "" : " - ", note.c_str());
+            for(const std::string &r : replies) { std::string nn; if(IsSatisfiedImpl(r, &nn)) { satisfied++; satNote = nn; } }
+            if(satisfied * 2 > (int)replies.size()) {
+                g_reviewSatisfied = true; g_reviewNote = satNote;
+                fprintf(stderr, "[ai] review: satisfied (%d of %d)%s%s\n", satisfied, (int)replies.size(), satNote.empty() ? "" : " - ", satNote.c_str());
                 return true;
             }
+            satisfied = 0;
         }
-        if(editing && attempt > 0 && !LoadForEdit(editFile, &unused)) return false;
-        Status st = BuildFromText(json, &report, editing);
-        fprintf(stderr, "[ai] %s\n", report.c_str());
+        // Every usable answer is built; the best one wins (OK before incomplete before failed, then
+        // the order of arrival). The document ends up holding the last one built, so the winner is
+        // built again when it was not the last.
+        struct Cand { std::string reply, json, report; Status st = Status::HARD; bool built = false; };
+        std::vector<Cand> cands;
+        int builtCount = 0, lastBuilt = -1;
+        for(const std::string &r : replies) {
+            if(opt.reviewing && IsSatisfiedImpl(r, &satNote)) { satisfied++; continue; }
+            Cand c; c.reply = r; c.json = ExtractJson(r);
+            if(editing && fromPrefetch) c.json = WrapAsPatch(c.json);
+            std::string unused;
+            if(editing && (attempt > 0 || builtCount > 0) && !LoadForEdit(editFile, &unused)) return false;
+            c.st = BuildFromText(c.json, &c.report, editing);
+            c.built = true; lastBuilt = (int)cands.size(); builtCount++;
+            if(replies.size() > 1) fprintf(stderr, "[ai] answer %d: %s\n", (int)cands.size() + 1, c.report.substr(0, 160).c_str());
+            cands.push_back(c);
+            if(c.st == Status::OK && !opt.reviewing && replies.size() == 1) break;
+        }
+        int best = -1, okCount = 0;
+        for(int i = 0; i < (int)cands.size(); i++) {
+            if(cands[i].st == Status::OK) okCount++;
+            if(best < 0 || (int)cands[i].st < (int)cands[best].st) best = i;   // Status: OK < SOFT < HARD
+        }
+        if(opt.reviewing && satisfied > 0 && satisfied > okCount) {
+            gLastReport = reportBefore;          // the corrections that were tried are not kept
+            g_reviewSatisfied = true; g_reviewNote = satNote;
+            fprintf(stderr, "[ai] review: satisfied%s%s\n", satNote.empty() ? "" : " - ", satNote.c_str());
+            return true;
+        }
+        if(best < 0) {      // nothing usable at all (e.g. all answers failed to parse as anything)
+            AiAddCorrection(&msgs, keep, replies[0], "the answer has no JSON object", opt);
+            continue;
+        }
+        if(replies.size() > 1)
+            fprintf(stderr, "[ai] %d answers built ok; using answer %d\n", okCount, best + 1);
+        const Cand &win = cands[best];
+        Status st = win.st;
+        std::string report = win.report;
+        if(best != lastBuilt && st != Status::HARD) {      // the document holds another answer: build the winner again
+            std::string unused2, r2;
+            if(editing && !LoadForEdit(editFile, &unused2)) return false;
+            BuildFromText(win.json, &r2, editing);
+        }
+        if(replies.size() == 1) fprintf(stderr, "[ai] %s\n", report.c_str());
 
         if(st == Status::OK || (st == Status::SOFT && attempt == opt.retries)) {
-            if(!opt.dumpJson.empty()) { std::ofstream(opt.dumpJson) << json << "\n"; }
+            if(!opt.dumpJson.empty()) { std::ofstream(opt.dumpJson) << win.json << "\n"; }
             return Save(outPath);
         }
-        if(st == Status::SOFT) softJson = json;
-        AiAddCorrection(&msgs, keep, reply, report, opt);
+        if(st == Status::SOFT) softJson = win.json;
+        AiAddCorrection(&msgs, keep, win.reply, report, opt);
     }
     if(!softJson.empty()) {
         std::string report, unused;
@@ -2740,10 +2859,42 @@ bool AiRunPlanned(const std::string &prompt, const AiOptions &optIn, const std::
     fprintf(stderr, "[ai] plan: %d steps\n", (int)steps.size());
     for(size_t i = 0; i < steps.size(); i++) fprintf(stderr, "[ai]   %d. %s\n", (int)i + 1, steps[i].c_str());
 
+    // A server that serves many connections at once: ask for every step now (each as a stand-alone
+    // body, the plan has all positions in world coordinates), then build them one after the other.
+    // A step whose answer does not build is asked again the normal way, on the part built so far.
+    std::vector<std::string> pre(steps.size());
+    if(opt.parallelSteps == "on" && steps.size() > 1 && opt.promptFile.empty() && opt.parallel > 1) {
+        std::vector<std::vector<ChatMsg>> jobs; std::vector<size_t> which;
+        std::string whole;
+        if(opt.contextTokens <= 0 || opt.contextTokens >= 6000)
+            for(size_t k = 0; k < steps.size(); k++) whole += "\n" + std::to_string(k + 1) + ". " + steps[k];
+        int outTokens = 0;
+        for(size_t i = 0; i < steps.size(); i++) {
+            std::string d = "Build ONLY this one step of a bigger part. The other steps are built separately and added "
+                            "later, so do not draw them. Use exactly the positions and sizes given.\nStep: " + steps[i];
+            if(!whole.empty()) d += "\nThe whole part, for orientation only:" + whole;
+            AiOptions so = opt; so.editorState.clear();
+            AiPlan p; std::string e;
+            if(!AiPlanMessages(so, d, "", nullptr, &p, &e)) continue;
+            std::vector<ChatMsg> cm;
+            for(const AiChatMessage &m : p.msgs) cm.push_back({m.role, m.content});
+            jobs.push_back(cm); which.push_back(i);
+            outTokens = std::max(outTokens, p.outputTokens);
+        }
+        if(jobs.size() > 1) {
+            fprintf(stderr, "[ai] asking for %d steps at once (up to %d in parallel) ...\n", (int)jobs.size(), opt.parallel);
+            AiOptions po2 = opt; po2.maxOutputTokens = outTokens;
+            std::vector<std::string> got; std::string e1;
+            LlmChatMany(po2, jobs, false, &got, &e1, nullptr, [](const std::string &m) { fprintf(stderr, "[ai] %s\n", m.c_str()); });
+            for(size_t k = 0; k < which.size(); k++) pre[which[k]] = got[k];
+        }
+    }
+
     std::string from = editFile;
     for(size_t i = 0; i < steps.size(); i++) {
         fprintf(stderr, "[ai] step %d/%d\n", (int)i + 1, (int)steps.size());
         AiOptions so = opt;
+        so.prefetched = pre[i];
         if(i > 0) so.editorState.clear();
         std::string sp = steps[i];
         bool ok = AiRun(sp, so, outPath, from);
@@ -2824,6 +2975,12 @@ bool AiCommand(const std::vector<std::string> &args) {
             }
         }
         else if(a == "--max-parallel") opt.maxParallel = std::max(0, atoi(need(i).c_str()));
+        else if(a == "--samples") opt.samples = std::max(1, std::min(16, atoi(need(i).c_str())));
+        else if(a == "--parallel") opt.parallel = std::max(1, std::min(32, atoi(need(i).c_str())));
+        else if(a == "--parallel-steps") {
+            opt.parallelSteps = need(i);
+            if(opt.parallelSteps != "on" && opt.parallelSteps != "off") { fprintf(stderr, "--parallel-steps: on or off.\n"); return false; }
+        }
         else if(a == "--retry-delay") opt.retryDelayMs = std::max(1, atoi(need(i).c_str()));
         else if(a == "--edit") editFile = need(i);
         else if(a == "--print-sketch") printSketch = true;
@@ -3191,6 +3348,15 @@ bool AiChat(const AiOptions &opt, const std::vector<AiChatMessage> &msgs, std::s
     std::vector<ChatMsg> m;
     for(const AiChatMessage &x : msgs) m.push_back({x.role, x.content});
     return LlmChat(opt, m, reply, err, cancel, onRetry);
+}
+
+int AiChatMany(const AiOptions &opt, const std::vector<AiChatMessage> &msgs, int n, std::vector<std::string> *replies,
+               std::string *err, const std::atomic<bool> *cancel,
+               const std::function<void(const std::string &)> &onRetry) {
+    std::vector<ChatMsg> m;
+    for(const AiChatMessage &x : msgs) m.push_back({x.role, x.content});
+    std::vector<std::vector<ChatMsg>> jobs(std::max(1, n), m);
+    return LlmChatMany(opt, jobs, true, replies, err, cancel, onRetry ? onRetry : [](const std::string &) {});
 }
 
 bool AiInspect(const AiOptions &opt, std::string *text, std::vector<std::string> *images, std::string *err) {

@@ -39,6 +39,11 @@ struct AiOptions {
     // Many clients, one server: at most this many requests in flight across all processes
     // that use the same endpoint (0 = no limit).
     int         maxParallel = 0;
+    // One run itself may use many connections at once (a server that serves requests in parallel):
+    int         samples = 1;           // ask n times at once and keep the best answer that builds
+    int         parallel = 8;          // most simultaneous requests of one run
+    std::string parallelSteps = "on";  // --plan: ask for all steps at once, then build them in order
+    std::string prefetched;            // internal: reply to use as the first answer (parallel steps)
     std::string editorState;   // JSON object, sent as an "editor_state:" line (empty: none)
     // Large parts: send a short outline of the bodies instead of the whole JSON ("auto" = when the
     // JSON would take a big part of the context window), and the full JSON of only some bodies.
@@ -140,6 +145,11 @@ void AiAddCorrection(std::vector<AiChatMessage> *msgs, size_t keep, const std::s
 bool AiChat(const AiOptions &opt, const std::vector<AiChatMessage> &msgs, std::string *reply,
             std::string *err, const std::atomic<bool> *cancel = nullptr,
             const std::function<void(const std::string &)> &onRetry = nullptr);
+// The same request n times at once (opt.samples answers, at most opt.parallel in flight); the answers
+// that failed stay empty. Returns how many came back. Network only, like AiChat.
+int AiChatMany(const AiOptions &opt, const std::vector<AiChatMessage> &msgs, int n, std::vector<std::string> *replies,
+               std::string *err, const std::atomic<bool> *cancel = nullptr,
+               const std::function<void(const std::string &)> &onRetry = nullptr);
 bool AiListModels(const AiOptions &opt, std::vector<std::string> *models, std::string *err);
 
 // Main thread only. Replaces the current document (like File -> New) by the
