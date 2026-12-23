@@ -374,6 +374,7 @@ public:
         AI_PROMPT             = 905,
         AI_PROMPT_FILE        = 906,
         AI_CONTEXT            = 907,
+        AI_CHAT               = 908,
         // For TTF text
         TTF_TEXT              = 300,
         // For the step dimension screen
@@ -450,6 +451,7 @@ public:
     void ShowEditView();
     void ShowTangentArc();
     void ShowAiAssistant();
+    void ShowAiChat();
     // Special screen, based on selection
     void DescribeSelection();
 

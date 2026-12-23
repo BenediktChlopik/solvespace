@@ -49,6 +49,12 @@ struct AiGuiState {
     std::string status = "idle";
     std::vector<std::string> models;
 
+    // Chat view: the conversation so far (kept while the program runs).
+    struct ChatEntry { bool user; bool ok; std::string text; };
+    std::vector<ChatEntry> chat;
+    bool showSettings = false;
+    std::string sent;                  // the description sent to the model (prompt + short chat history)
+
     std::shared_ptr<Job> job;
     std::vector<AiChatMessage> msgs;   // conversation of the running generation
     size_t keepMsgs = 0;               // the request part of msgs; corrections are re-added after it
@@ -100,6 +106,29 @@ void Save() {
 }
 
 bool Busy() { return G.job != nullptr; }
+
+void ChatAdd(bool user, const std::string &text, bool ok = true) {
+    G.chat.push_back({user, ok, text});
+    if(G.chat.size() > 200) G.chat.erase(G.chat.begin(), G.chat.begin() + 50);
+}
+
+// The request as the model gets it: the message plus the user's last requests in this chat, so
+// that "make it a bit bigger again" has something to refer to.
+std::string WithHistory(const std::string &text) {
+    std::vector<std::string> prev;
+    for(size_t i = 0; i + 1 < G.chat.size() && true; i++)
+        if(G.chat[i].user) prev.push_back(G.chat[i].text);
+    // the entry just added is the current message
+    if(!prev.empty()) prev.pop_back();
+    if(prev.empty()) return text;
+    std::string h;
+    for(size_t i = prev.size() > 2 ? prev.size() - 2 : 0; i < prev.size(); i++) {
+        std::string p = prev[i].substr(0, 80);
+        for(char &c : p) if(c == '\n') c = ' ';
+        h += (h.empty() ? "" : "; ") + p;
+    }
+    return text + " [earlier requests in this chat: " + h + "]";
+}
 
 void Refresh() {
     SS.TW.GoToScreen(TextWindow::Screen::AI_ASSISTANT);
@@ -167,7 +196,7 @@ void AiGuiPoll() {
         if(AiLooksLikeContextOverflow(job->err) && G.plan.profile == "full" && !G.havePromptData) {
             AiOptions o = G.opt; o.profile = "compact";
             AiPlan p; std::string e;
-            if(AiPlanMessages(o, G.prompt, G.current, nullptr, &p, &e)) {
+            if(AiPlanMessages(o, G.sent, G.current, nullptr, &p, &e)) {
                 G.plan = p; G.msgs = p.msgs; G.keepMsgs = p.msgs.size();
                 StartChat();
                 Refresh();
@@ -175,6 +204,7 @@ void AiGuiPoll() {
             }
         }
         G.status = "failed: " + job->err;
+        ChatAdd(false, G.status, false);
         Refresh();
         return;
     }
@@ -192,6 +222,7 @@ void AiGuiPoll() {
     }
     if(r == 0 || (r == 1 && G.attempt >= G.opt.retries)) {
         G.status = report;
+        ChatAdd(false, report, r == 0);
         if(G.editMode) G.undoCountAfter = SS.undo.cnt;
         else GraphicsWindow::MenuView(Command::ZOOM_TO_FIT);
         SS.unsaved = true;
@@ -202,6 +233,7 @@ void AiGuiPoll() {
         StartChat();
     } else {
         G.status = "rejected: " + report;
+        ChatAdd(false, G.status, false);
     }
     Refresh();
 }
@@ -265,10 +297,13 @@ void ScreenUndoAi(int, uint32_t) {
     G.status = "AI change undone";
 }
 
+bool g_fromEditControl = false;   // a modal dialog must not open from inside an edit handler
+
 void ScreenGenerate(int, uint32_t) {
     if(Busy()) return;
     if(G.prompt.empty()) { G.status = "enter a description first"; return; }
     if(G.opt.model.empty()) { G.status = "select a model first"; return; }
+    if(G.sent.empty()) G.sent = G.prompt;
 
     G.havePromptData = false;
     if(!G.promptFile.empty()) {
@@ -285,13 +320,17 @@ void ScreenGenerate(int, uint32_t) {
     } else {
         G.opt.editorState.clear();
         // The generated model replaces the current document, like File -> New.
-        if(!SS.OkayToStartNewFile()) return;
+        if(g_fromEditControl) {
+            if(SS.unsaved) { G.status = "unsaved changes: save first, or switch to \"change the current sketch\" (settings)"; return; }
+        } else if(!SS.OkayToStartNewFile()) {
+            return;
+        }
         SS.saveFile.Clear();
     }
     G.undoCountAfter = -1;
     G.current = current;
     std::string perr;
-    if(!AiPlanMessages(G.opt, G.prompt, current, G.havePromptData ? &G.promptData : nullptr,
+    if(!AiPlanMessages(G.opt, G.sent, current, G.havePromptData ? &G.promptData : nullptr,
                        &G.plan, &perr)) { G.status = perr; return; }
     G.msgs     = G.plan.msgs;
     G.keepMsgs = G.msgs.size();
@@ -303,6 +342,7 @@ void ScreenCancel(int, uint32_t) {
     if(G.job) G.job->cancel = true;   // stops waiting between retries
     G.job = nullptr;   // the worker finishes in the background; its result is dropped
     G.status = "cancelled";
+    ChatAdd(false, "cancelled", false);
 }
 
 void PrintWrapped(const std::string &text, const char *prefix) {
@@ -324,10 +364,57 @@ void PrintWrapped(const std::string &text, const char *prefix) {
     }
 }
 
+
+// Sends a message from the chat input.
+void Send(const std::string &textIn) {
+    std::string text = textIn;
+    while(!text.empty() && (text.back() == ' ' || text.back() == '\n')) text.pop_back();
+    size_t b = 0; while(b < text.size() && text[b] == ' ') b++;
+    text = text.substr(b);
+    if(text.empty() || Busy()) return;
+    ChatAdd(true, text);
+    G.prompt = text;
+    G.sent = WithHistory(text);
+    size_t before = G.chat.size();
+    g_fromEditControl = true;
+    ScreenGenerate(0, 0);
+    g_fromEditControl = false;
+    if(!Busy() && G.chat.size() == before) ChatAdd(false, G.status, false);   // refused before asking
+}
+
+void ScreenChatInput(int, uint32_t) { Edit(TextWindow::Edit::AI_CHAT, "", 3); }
+void ScreenSettings(int, uint32_t)  { G.showSettings = true; }
+void ScreenChatView(int, uint32_t)  { G.showSettings = false; }
+void ScreenClearChat(int, uint32_t) { if(!Busy()) { G.chat.clear(); G.status = "idle"; } }
+
+struct ChatLine { int kind; bool ok; std::string text; };   // kind 0 = label, 1 = text
+
+void Wrap(const std::string &text, size_t W, std::vector<std::string> *out) {
+    size_t pos = 0;
+    if(text.empty()) out->push_back("");
+    while(pos < text.size()) {
+        size_t n = std::min(W, text.size() - pos);
+        size_t nl = text.find('\n', pos);
+        if(nl != std::string::npos && nl - pos < n) n = nl - pos;
+        else if(pos + n < text.size()) {
+            size_t sp = text.rfind(' ', pos + n);
+            if(sp != std::string::npos && sp > pos) n = sp - pos;
+        }
+        std::string line = text.substr(pos, n);
+        for(char &c : line) if(c == '%') c = ' ';
+        out->push_back(line);
+        pos += n;
+        while(pos < text.size() && (text[pos] == ' ' || text[pos] == '\n')) pos++;
+    }
+}
+
 } // namespace
 
 void TextWindow::ShowAiAssistant() {
     Load();
+    if(G.opt.model.empty() && G.chat.empty()) G.showSettings = true;   // first start: set up the server
+    if(!G.showSettings) { ShowAiChat(); return; }
+    Printf(false, "%Fd%Ll%f[< back to the chat]%E", &ScreenChatView);
     Printf(true, "%Ft local LLM (OpenAI-compatible server)%E");
 
     Printf(false, "%Ft endpoint%E");
@@ -399,6 +486,59 @@ void TextWindow::ShowAiAssistant() {
     PrintWrapped(G.status, "  ");
 }
 
+void TextWindow::ShowAiChat() {
+    Printf(true, "%Ft AI chat  %Fl%Ll%f[settings]%E %Fl%Ll%f[clear]%E", &ScreenSettings, &ScreenClearChat);
+
+    // all lines of the conversation, then only the last ones that fit the window
+    std::vector<ChatLine> lines;
+    for(const AiGuiState::ChatEntry &e : G.chat) {
+        lines.push_back({0, e.ok, e.user ? "you" : "AI"});
+        std::vector<std::string> w;
+        Wrap(e.text, 40, &w);
+        bool user = e.user;
+        for(const std::string &l : w) lines.push_back({user ? 1 : 2, e.ok, l});
+    }
+    if(Busy()) {
+        lines.push_back({0, true, "AI"});
+        std::vector<std::string> w;
+        Wrap(G.status, 40, &w);
+        for(size_t i = 0; i < w.size() && i < 3; i++) lines.push_back({3, true, w[i]});
+    }
+    size_t avail = (size_t)std::max(6, halfRows / 2 - 9);
+    size_t from = lines.size() > avail ? lines.size() - avail : 0;
+    if(lines.empty()) {
+        Printf(false, "%Fg  Describe a part or a change below.");
+        Printf(false, "%Fg  e.g. \"a plate 80x50x5 mm with 4 holes\"");
+        Printf(false, "%Fg  The sketch in the editor is sent along,");
+        Printf(false, "%Fg  so \"make it 10 mm wider\" works.");
+    }
+    if(from > 0) Printf(false, "%Fg  ... %d earlier line(s)", (int)from);
+    for(size_t i = from; i < lines.size(); i++) {
+        const ChatLine &l = lines[i];
+        if(l.kind == 0) {
+            if(l.text == "you") Printf(false, "%Ft %s%E", l.text.c_str());
+            else                Printf(false, "%Fi %s%E", l.text.c_str());
+        }
+        else if(l.kind == 1) Printf(false, "%Ba  %s", l.text.c_str());
+        else if(l.kind == 3) Printf(false, "%Fg  %s", l.text.c_str());
+        else if(l.ok) Printf(false, "%Fd  %s", l.text.c_str());
+        else          Printf(false, "%Fx  %s", l.text.c_str());
+    }
+
+    Printf(false, "");
+    if(Busy()) Printf(false, "%Bd %Fx%Ll%f[cancel]%E %Fg  working...%E", &ScreenCancel);
+    else       Printf(false, "%Ba %Fl%Ll%f[type a message, Enter sends]%E", &ScreenChatInput);
+    if(!Busy() && G.undoCountAfter >= 0 && SS.undo.cnt == G.undoCountAfter)
+        Printf(false, "%Bd %Fl%Ll%f[undo AI change]%E", &ScreenUndoAi);
+    if(G.editMode) {
+        SS.GW.GroupSelection();
+        int n = SS.GW.gs.n + SS.GW.gs.constraints;
+        if(n > 0) Printf(false, "%Fg  selection: %d item(s), sent to the model", n);
+    } else {
+        Printf(false, "%Fg  mode: new document (see settings)");
+    }
+}
+
 bool TextWindow::EditControlDoneForAi(const std::string &s) {
     Load();
     switch(edit.meaning) {
@@ -421,6 +561,7 @@ bool TextWindow::EditControlDoneForAi(const std::string &s) {
         case Edit::AI_RETRIES:     G.opt.retries = std::min(10, std::max(0, atoi(s.c_str()))); break;
         case Edit::AI_PROMPT:      G.prompt = s; break;
         case Edit::AI_PROMPT_FILE: G.promptFile = s; break;
+        case Edit::AI_CHAT:        Send(s); return true;
         default: return false;
     }
     Save();
