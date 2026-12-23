@@ -39,6 +39,7 @@ struct AiOptions {
     // Many clients, one server: at most this many requests in flight across all processes
     // that use the same endpoint (0 = no limit).
     int         maxParallel = 0;
+    std::string editorState;   // JSON object, sent as an "editor_state:" line (empty: none)
 };
 
 // A replacement system prompt plus worked examples (--prompt-file), as JSON:
@@ -123,7 +124,9 @@ int AiBuildDocument(const std::string &reply, std::string *report, std::string *
 // Describes the active sketch (and its extrusion) as the JSON the model understands.
 // Returns false with an explanation if the document holds something that cannot be
 // represented; *json is empty for a blank sketch.
-bool AiExportSketch(std::string *json, std::string *why);
+// editorState (optional): a JSON object that describes what the user sees in the editor: selected
+// items (as ids of the exported sketch), view direction, active plane, degrees of freedom.
+bool AiExportSketch(std::string *json, std::string *why, std::string *editorState = nullptr);
 
 // Entry point for `solvespace-cli ai-sketch ...`
 bool AiCommand(const std::vector<std::string> &args);

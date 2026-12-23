@@ -765,6 +765,59 @@ class TestPlanesAndBodies(Work):
                 self.assertIn(word, p)
 
 
+class TestEditorState(Work):
+    STATE = '{"selected":["L2"],"view":{"name":"front","screen_right":"+X","screen_up":"+Z"}}'
+
+    def test_state_is_sent_after_the_sketch(self):
+        self.srv = FakeLLM([PLATE])
+        r = self.llm(extra=["--editor-state", self.STATE])
+        self.assertEqual(r.returncode, 0, r.err)
+        last = self.srv.requests[0]["messages"][-1]["content"]
+        self.assertTrue(last.endswith("\neditor_state: " + self.STATE), last)
+        self.assertIn("current_sketch: none\neditor_state:", last)
+
+    def test_no_state_no_line(self):
+        self.srv = FakeLLM([PLATE])
+        self.llm()
+        self.assertNotIn("editor_state", self.srv.requests[0]["messages"][-1]["content"])
+
+    def test_state_survives_correction_rounds(self):
+        js = json.loads(PLATE); js["constraints"] = js["constraints"][:3]
+        self.srv = FakeLLM([json.dumps(js), PLATE])
+        r = self.llm(extra=["--editor-state", self.STATE, "--retries", "2"])
+        self.assertEqual(r.returncode, 0, r.err)
+        for q in self.srv.requests:
+            self.assertIn("editor_state: " + self.STATE, q["messages"][1]["content"])
+
+    def test_bad_state_is_refused(self):
+        for bad in ("nope", "[1]", '"x"', "{" + '"a":1,' * 1000 + '"b":2}'):
+            r = ai(["-p", "x", "-o", self.f("o.slvs"), "--editor-state", bad])
+            with self.subTest(bad[:10]):
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("--editor-state", r.err)
+
+    def test_state_counts_against_the_context_budget(self):
+        self.srv = FakeLLM([PLATE])
+        big = '{"selected":[' + ",".join('"L%d"' % i for i in range(300)) + ']}'
+        r = self.llm(extra=["--editor-state", big, "--context", "2000"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.srv.requests, [])
+
+    def test_prompts_explain_the_state(self):
+        for prof in ("full", "compact"):
+            self.srv = FakeLLM([PLATE])
+            self.llm(extra=["--prompt-profile", prof])
+            p = self.srv.requests[0]["messages"][0]["content"]
+            self.srv.close()
+            for w in ("editor_state", "selected", "screen_right"):
+                self.assertIn(w, p, prof)
+
+    def test_bodies_next_to_top_level_sketch_is_an_error(self):
+        _, rep = self.build({"entities": [], "bodies": [{"entities": [], "extrude": {"depth": 1}}]})
+        self.assertEqual(rep["status"], "failed")
+        self.assertIn("next to", rep["report"])
+
+
 class TestPromptFile(Work):
     def prompt(self, **kw):
         p = {"system": "SYS", "demos": [{"description": "d", "current_sketch": "none", "sketch_json": "{}"}]}

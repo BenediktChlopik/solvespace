@@ -583,7 +583,8 @@ void TextWindow::Show() {
         Printf(true, "%Fl%f%Ll(cancel operation)%E",
             &TextWindow::ScreenUnselectAll);
     } else if((gs.n > 0 || gs.constraints > 0) &&
-                                    shown.screen != Screen::PASTE_TRANSFORMED)
+                                    shown.screen != Screen::PASTE_TRANSFORMED &&
+                                    shown.screen != Screen::AI_ASSISTANT)
     {
         if(edit.meaning != Edit::TTF_TEXT) HideEditControl();
         ShowHeader(false);

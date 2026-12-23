@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <set>
 #include <functional>
 #include <map>
 #include <sstream>
@@ -493,6 +494,10 @@ HOW TO BUILD A GOOD SKETCH
 - A part made of several solids (a table, a bracket, a frame) is {"bodies":[ BODY, BODY, ... ]}, at most 16, each BODY exactly like the single sketch above (plane, offset, entities, constraints, extrude). Every body needs its "extrude". Each body has its own ids and its own ORIGIN. The bodies are united into one solid. Let touching bodies overlap by a little so that they join.
 - Work out the world position of every body first (which axis it extends along, from where to where), then choose plane, offset, sketch coordinates and depth.
 
+THE EDITOR (optional "editor_state" line after current_sketch)
+- It tells what the user sees: "selected" = ids from current_sketch that are selected right now ("L2", "C1", "L1.p1"; a face or edge of the solid is given as the sketch item it comes from, counted in "selected_on_solid"; "selected_other" / "selected_constraints" = counts of items that have no id); "view" = what the screen shows (name top/front/right/..., screen_right / screen_up = the world axes that point right and up on the screen); "drawing_on" = plane, offset and body the user is sketching on; "free_dof" = degrees of freedom still open there.
+- Requests like "this hole", "the selected line", "make it taller", "move it to the left" refer to it: act on the selected ids, and take left/right/up/down from the view. With nothing selected, "this" means the whole part. Never output editor_state; it is not part of the answer.
+
 CHANGING A SKETCH
 - Answer with the COMPLETE changed JSON, never only the difference.
 - Keep all ids, entities and constraints that the change does not touch.
@@ -609,6 +614,7 @@ Rules:
 - Add "extrude" only when a thickness or height is asked; symmetric:true goes half to each side.
 - Planes: "plane":"XY" (default; sketch x=X, y=Y, extrudes towards +Z), "XZ" (x=X, y=Z, towards +Y), "YZ" (x=Y, y=Z, towards +X); "offset" moves the plane along that axis (mm). ORIGIN is the plane's origin.
 - Several solids (table, bracket, frame): {"bodies":[BODY,...]} up to 16, each BODY = plane, offset, entities, constraints, extrude (required), own ids and ORIGIN; they are united. Work out each body's world position first; let touching bodies overlap slightly.
+- Optional "editor_state" line: "selected" = ids selected in the editor ("this"/"the selected" means them), "view" = screen_right / screen_up world axes (for left/right/up/down), "drawing_on" = plane/offset/body being sketched. Never output it.
 
 EXAMPLE 1
 description: plate 80x50 mm, 5 mm thick, 4 holes of 4 mm diameter, 6 mm from the edges
@@ -1291,6 +1297,13 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
             if(b.t != Json::OBJ) { report = "Every entry of \"bodies\" must be an object."; return Status::HARD; }
             bodies.push_back(&b);
         }
+        for(const char *k : {"entities", "constraints", "extrude", "plane", "offset"}) {
+            if(root.Get(k)) {
+                report = std::string("\"") + k + "\" is next to \"bodies\": put it inside the bodies instead "
+                         "(a part is either one sketch or a list of bodies).";
+                return Status::HARD;
+            }
+        }
         multi = true;
     } else {
         bodies.push_back(&root);
@@ -1400,7 +1413,7 @@ std::string Num9(double v) {
 
 class Exporter {
 public:
-    std::string json, why;
+    std::string json, why, state;
     bool Export();
 
 private:
@@ -1412,6 +1425,9 @@ private:
     bool IsOrigin(hEntity e) const { return e == originPt || e == originPt2; }
     int nl = 0, nc = 0, na = 0;               // id counters, shared by all bodies so ids stay unique
     bool ExportBody(const BodyInfo &b, std::string *out);
+public:
+    std::string EditorState(const std::vector<BodyInfo> &used);
+private:
 
     bool Unsupported(const std::string &s) { if(why.empty()) why = s; return false; }
     bool Point(hEntity e, std::string *out);
@@ -1613,6 +1629,69 @@ bool Exporter::ExportBody(const BodyInfo &t, std::string *out) {
     return true;
 }
 
+static std::string AxisName(const Vector &v) {
+    struct A { const char *n; Vector d; } as[6] = {
+        {"+X", Vector::From(1, 0, 0)}, {"-X", Vector::From(-1, 0, 0)}, {"+Y", Vector::From(0, 1, 0)},
+        {"-Y", Vector::From(0, -1, 0)}, {"+Z", Vector::From(0, 0, 1)}, {"-Z", Vector::From(0, 0, -1)}};
+    for(const A &a : as) if(v.Dot(a.d) > 0.9995) return a.n;
+    return "";
+}
+
+// What the user sees and has selected, in the vocabulary of the exported JSON.
+std::string Exporter::EditorState(const std::vector<BodyInfo> &used) {
+    std::string sel;
+    int other = 0, nConstraints = 0, solid = 0;
+    std::set<std::string> seen;
+    for(GraphicsWindow::Selection &s : SS.GW.selection) {
+        if(s.constraint.v) { nConstraints++; continue; }
+        if(!s.entity.v) continue;
+        std::string name;
+        bool found = Whole(s.entity, &name) || Point(s.entity, &name);
+        if(!found) {
+            // A face, edge or point of the extruded solid: report the sketch item it comes from.
+            Group *g = SK.GetGroup(s.entity.group());
+            if(g && g->type == Group::Type::EXTRUDE) {
+                for(auto &kv : g->remap) {
+                    if(g->h.entity(kv.second.v) != s.entity) continue;
+                    if(Whole(kv.first.input, &name) || Point(kv.first.input, &name)) { found = true; solid++; }
+                    break;
+                }
+            }
+        }
+        if(!found) { other++; continue; }
+        if(seen.insert(name).second) sel += (sel.empty() ? "" : ",") + JsonEscape(name);
+    }
+    Vector right = SS.GW.projRight, up = SS.GW.projUp, toViewer = right.Cross(up);
+    std::string r = AxisName(right), u = AxisName(up), t = AxisName(toViewer), vname = "free";
+    if(!t.empty()) {
+        vname = t == "+Z" ? "top" : t == "-Z" ? "bottom" : t == "-Y" ? "front" : t == "+Y" ? "back"
+              : t == "+X" ? "right" : "left";
+    }
+    auto vec = [](const Vector &v) {
+        return "[" + Num9(std::round(v.x * 100) / 100) + "," + Num9(std::round(v.y * 100) / 100) + "," +
+               Num9(std::round(v.z * 100) / 100) + "]";
+    };
+    std::string j = "{\"selected\":[" + sel + "]";
+    if(solid) j += ",\"selected_on_solid\":" + std::to_string(solid);
+    if(other) j += ",\"selected_other\":" + std::to_string(other);
+    if(nConstraints) j += ",\"selected_constraints\":" + std::to_string(nConstraints);
+    j += ",\"view\":{\"name\":\"" + vname + "\",\"screen_right\":" +
+         (r.empty() ? vec(right) : "\"" + r + "\"") + ",\"screen_up\":" +
+         (u.empty() ? vec(up) : "\"" + u + "\"") + "}";
+    Group *ag = SK.GetGroup(SS.GW.activeGroup);
+    if(ag && ag->type == Group::Type::DRAWING_WORKPLANE) {
+        for(size_t i = 0; i < used.size(); i++) {
+            if(used[i].sketch == ag->h) {
+                static const char *planes[3] = {"XY", "XZ", "YZ"};
+                j += std::string(",\"drawing_on\":{\"plane\":\"") + planes[used[i].axis] + "\",\"offset\":" +
+                     Num9(used[i].offset) + ",\"body\":" + std::to_string(i) + "}";
+            }
+        }
+        j += ",\"free_dof\":" + std::to_string(ag->solved.dof);
+    }
+    return j + "}";
+}
+
 bool Exporter::Export() {
     std::vector<BodyInfo> bodies;
     if(!FindBodies(&bodies, &why)) { why = "Cannot edit the current document: " + why + "."; return false; }
@@ -1634,6 +1713,7 @@ bool Exporter::Export() {
         if(!ExportBody(b, &p)) { why = "Cannot edit the current sketch: " + why + "."; return false; }
         parts.push_back(p);
     }
+    state = EditorState(used);
     if(parts.size() == 1) { json = parts[0]; return true; }
     json = "{\"bodies\":[";
     for(size_t i = 0; i < parts.size(); i++) json += (i ? "," : "") + parts[i];
@@ -1687,9 +1767,10 @@ bool Save(const std::string &outPath) {
 //-----------------------------------------------------------------------------
 // Public API
 //-----------------------------------------------------------------------------
-bool AiExportSketch(std::string *json, std::string *why) {
+bool AiExportSketch(std::string *json, std::string *why, std::string *editorState) {
     Exporter e;
     if(!e.Export()) { *why = e.why; return false; }
+    if(editorState) *editorState = e.state;
     if(e.json.find("\"entities\":[]") != std::string::npos) *json = "";   // blank document
     else *json = e.json;
     return true;
@@ -1849,6 +1930,7 @@ bool AiCommand(const std::vector<std::string> &args) {
         else if(a == "--http-retries") opt.httpRetries = atoi(need(i).c_str());
         else if(a == "--context") opt.contextTokens = std::max(0, atoi(need(i).c_str()));
         else if(a == "--prompt-profile") opt.profile = need(i);
+        else if(a == "--editor-state") opt.editorState = need(i);
         else if(a == "--max-parallel") opt.maxParallel = std::max(0, atoi(need(i).c_str()));
         else if(a == "--retry-delay") opt.retryDelayMs = std::max(1, atoi(need(i).c_str()));
         else if(a == "--edit") editFile = need(i);
@@ -1877,6 +1959,13 @@ bool AiCommand(const std::vector<std::string> &args) {
         fprintf(stderr, "ai-sketch: --api must be 'ollama' or 'openai'.\n"); return false;
     }
     if(opt.retries < 0 || opt.retries > 10) opt.retries = 3;
+    if(!opt.editorState.empty()) {
+        Json es; std::string perr;
+        if(opt.editorState.size() > 4000 || !JsonParser(opt.editorState).Parse(&es, &perr) || es.t != Json::OBJ) {
+            fprintf(stderr, "ai-sketch: --editor-state must be a JSON object of at most 4000 characters.\n");
+            return false;
+        }
+    }
     return finish(AiRun(prompt, opt, out, editFile));
 }
 
@@ -1884,9 +1973,11 @@ bool AiCommand(const std::vector<std::string> &args) {
 // Helpers for the GUI (aigui.cpp)
 //-----------------------------------------------------------------------------
 // One user turn: the layout that the built-in prompt and any prompt file describe.
-static std::string UserTurn(const std::string &description, const std::string &currentSketch) {
+static std::string UserTurn(const std::string &description, const std::string &currentSketch,
+                            const std::string &editorState = "") {
     return "description: " + description + "\ncurrent_sketch: " +
-           (currentSketch.empty() ? std::string("none") : currentSketch);
+           (currentSketch.empty() ? std::string("none") : currentSketch) +
+           (editorState.empty() ? std::string() : "\neditor_state: " + editorState);
 }
 
 int AiEstimateTokens(const std::string &text) { return (int)(text.size() / 2.8) + 1; }
@@ -1895,7 +1986,8 @@ bool AiLooksLikeContextOverflow(const std::string &err) { return LooksLikeContex
 
 static std::vector<AiChatMessage> BuildMessages(const std::string &system, const AiPrompt *prompt,
                                                 const std::string &description,
-                                                const std::string &currentSketch) {
+                                                const std::string &currentSketch,
+                                                const std::string &editorState) {
     std::vector<AiChatMessage> m;
     m.push_back({"system", system});
     if(prompt) {
@@ -1904,7 +1996,7 @@ static std::vector<AiChatMessage> BuildMessages(const std::string &system, const
             m.push_back({"assistant", d.sketchJson});
         }
     }
-    m.push_back({"user", UserTurn(description, currentSketch)});
+    m.push_back({"user", UserTurn(description, currentSketch, editorState)});
     return m;
 }
 
@@ -1936,7 +2028,7 @@ bool AiPlanMessages(const AiOptions &opt, const std::string &description,
     }
     int ctx = opt.contextTokens, reserve = OutputReserve(opt, currentSketch), needed = 0;
     for(const Cand &c : cands) {
-        std::vector<AiChatMessage> m = BuildMessages(c.system, prompt, description, currentSketch);
+        std::vector<AiChatMessage> m = BuildMessages(c.system, prompt, description, currentSketch, opt.editorState);
         int tok = MessageTokens(m);
         needed = std::max(needed, tok + reserve);
         if(ctx <= 0 || tok + reserve <= ctx) {
@@ -1953,7 +2045,7 @@ bool AiPlanMessages(const AiOptions &opt, const std::string &description,
     int smallest = 1 << 30;
     for(const Cand &c : cands)
         smallest = std::min(smallest, MessageTokens(BuildMessages(c.system, prompt, description,
-                                                                  currentSketch)) + reserve);
+                                                                  currentSketch, opt.editorState)) + reserve);
     *err = ssprintf("The request needs about %d tokens (prompt, %s and room for the answer) but the "
                     "context window is %d. Use a model/setting with a larger context (--context), "
                     "a shorter description%s.", smallest,

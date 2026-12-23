@@ -273,8 +273,10 @@ void ScreenGenerate(int, uint32_t) {
     if(G.editMode) {
         // Describe the current sketch to the model, so that "10 mm wider" can work.
         std::string why;
-        if(!AiExportSketch(&current, &why)) { G.status = why; return; }
+        G.opt.editorState.clear();
+        if(!AiExportSketch(&current, &why, &G.opt.editorState)) { G.status = why; return; }
     } else {
+        G.opt.editorState.clear();
         // The generated model replaces the current document, like File -> New.
         if(!SS.OkayToStartNewFile()) return;
         SS.saveFile.Clear();
@@ -360,6 +362,14 @@ void TextWindow::ShowAiAssistant() {
     Printf(false, "%Ft prompt file (optional)%E");
     Printf(false, "%Ba   %s %Fl%Ll%f[change]%E",
            G.promptFile.empty() ? "(built-in prompt)" : G.promptFile.c_str(), &ScreenPromptFile);
+
+    if(G.editMode) {
+        SS.GW.GroupSelection();
+        int n = SS.GW.gs.n + SS.GW.gs.constraints;
+        Printf(false, "");
+        if(n > 0) Printf(false, "%Ft selection %Fd%d item(s), sent to the model%E", n);
+        else      Printf(false, "%Ft selection %Fdnone (click to pick)%E");
+    }
 
     Printf(false, "");
     Printf(false, "%Ft describe the part or the change%E");
