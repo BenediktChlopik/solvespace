@@ -70,6 +70,10 @@ solvespace-cli ai-sketch --edit plate.slvs --print-sketch           # current sk
 | `--timeout`, `--http-retries <n>`, `--retry-delay <ms>` | HTTP error codes are retried forever by default |
 | `--context <tokens>`, `--prompt-profile auto\|full\|compact` | small context windows (default 8192) |
 | `--max-parallel <n>` | max requests in flight per endpoint across all processes |
+| `--outline auto\|on\|off`, `--detail 0,2` | big parts: send a short outline, full JSON only of these bodies (and the selected ones) |
+| `--plan` | split a big request into steps (see "Complex parts with small models") |
+| `--schema on\|off` | force the answer into a JSON schema (Ollama `format`, OpenAI `json_schema`); GUI: "force JSON schema" |
+| `--examples auto\|all` | with a small context, keep only the prompt examples that fit the request |
 | `--prompt-file`, `--dump-json`, `--report-json <file>` | own prompt, raw reply, machine-readable result |
 
 `--report-json` writes `{status: ok|incomplete|failed, dof, solid, bbox, volume, report}`,
@@ -85,11 +89,52 @@ also on LLM errors.
 
 `offset` (mm) moves the plane along that axis. One sketch: put `plane`, `offset`, `entities`,
 `constraints`, `extrude` at the top level. Several solids: `{"bodies": [ {...}, {...} ]}`
-(up to 16, each with its own ids, its own `ORIGIN` and a required `extrude`).
+(up to 48, each with its own ids, its own `ORIGIN` and a required `extrude`).
 `test/ai/examples/desk_four_planes.json` is a desk (top, leg, shelf rail on XZ, side rail on YZ).
 Changing a part later works for everything this assistant made: the whole part (all bodies,
 planes and offsets) is sent to the model as JSON and rebuilt from its answer, as one undo step.
 Documents with other groups or content the JSON cannot express are refused, not damaged.
+
+## Complex parts with small models
+
+The model never has to write a whole big part in one answer:
+
+* **Parameters and expressions:** `{"params": {"W": 60, "T": "W/10"}, ...}`, then any number can be
+  an expression: `"depth": "T*2"`, `"value": "W-10"` (`+ - * /`, parentheses, `pi`).
+* **Repeats:** a body with `"repeat": {"count": 4, "x": 50, "y": 0, "offset": 0}` becomes 4 shifted
+  copies (legs, holes, shelves). Not with `fix` constraints.
+* **Cuts:** `"extrude": {"depth": 20, "mode": "cut"}` removes the body from everything before it
+  (not allowed as first body). A cut that starts or ends exactly in a face of the part is refused
+  (see the SolveSpace bug below).
+* **Separate pieces:** a body that touches nothing is reported to the model as a floating piece
+  (soft error, it is asked to fix it); `"allow_disconnected": true` allows loose pieces.
+* **Patches:** `{"patch": [{"op": "add_body", "body": {...}}, {"op": "replace_body", "index": 2, "body": {...}},
+  {"op": "remove_body", "index": 1}, {"op": "set", "index": 0, "path": "extrude.depth", "value": 12}]}`
+  changes an existing part without rewriting it.
+* **Outline:** when the part's JSON would take more than 30 % of the context window (or with
+  `--outline on`) the request carries only a summary per body (plane, offset, extrude, world box) plus
+  the full JSON of the selected bodies, and the model answers with a patch.
+* **Planner (`--plan`, CLI):** one call splits the request into 2 to 12 self-contained steps with all
+  sizes and positions; each step then runs as an ordinary edit of the part built so far, so one
+  request never needs more context than one step. If step N fails, steps 1 to N-1 stay in the output file.
+* **Schema:** `--schema on` makes the server constrain the output to the JSON structure (keys, types,
+  operation names). Servers that answer 400/422 are retried once without it.
+* **Examples:** with a context of 16k or less the built-in prompt keeps only the examples that match the request.
+
+Not done: fillets and chamfers, revolve, tilted planes and sketches on faces (not possible with the
+current building blocks). The planner is not in the GUI yet.
+
+## Benchmark
+
+```sh
+python3 test/ai/bench.py build/bin/solvespace-cli --selftest     # checks the tasks, no model needed
+python3 test/ai/bench.py build/bin/solvespace-cli --endpoint http://127.0.0.1:11434 --model qwen2.5-coder:7b \
+    --context 8192 --repeat 3 -j 2 [--plan] [--schema on] --json result.json
+```
+
+19 tasks (single sketches, edits, multi-body parts with repeat and cut) are scored by the size
+and volume of the finished solid. No real model has been run against it yet, so there are no
+published numbers.
 
 ## Behaviour with servers
 
@@ -106,7 +151,7 @@ Documents with other groups or content the JSON cannot express are refused, not 
 ## Tests
 
 ```sh
-python3 test/ai/run_tests.py build/bin/solvespace-cli             # 79 tests, no model needed
+python3 test/ai/run_tests.py build/bin/solvespace-cli             # 118 tests, no model needed
 python3 test/ai/check_prompt_examples.py build/bin/solvespace-cli # prompt examples really build
 python3 test/ai/fake_llm.py --port 11500 --reply good.json        # fake model for the GUI
 ```

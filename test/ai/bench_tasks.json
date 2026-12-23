@@ -1,0 +1,351 @@
+[
+ {
+  "name": "table_four_legs",
+  "description": "Table: top 1200 x 600 mm and 30 mm thick, its upper face at height 730 mm; four legs of 50 x 50 mm and 700 mm height under the four corners.",
+  "expect": {
+   "bbox": [
+    1200,
+    600,
+    730
+   ],
+   "volume": 28600000
+  },
+  "reference": {
+   "bodies": [
+    {
+     "plane": "XY",
+     "offset": 700,
+     "entities": [
+      {
+       "id": "T",
+       "type": "rectangle",
+       "p1": [
+        0,
+        0
+       ],
+       "p2": [
+        1200,
+        600
+       ]
+      }
+     ],
+     "constraints": [
+      {
+       "type": "coincident",
+       "a": "T.p1",
+       "b": "ORIGIN"
+      },
+      {
+       "type": "distance",
+       "a": "T.p1",
+       "b": "T.p2",
+       "value": 1200
+      },
+      {
+       "type": "distance",
+       "a": "T.p2",
+       "b": "T.p3",
+       "value": 600
+      }
+     ],
+     "extrude": {
+      "depth": 30
+     }
+    },
+    {
+     "plane": "XY",
+     "offset": 0,
+     "entities": [
+      {
+       "id": "A",
+       "type": "rectangle",
+       "p1": [
+        0,
+        0
+       ],
+       "p2": [
+        50,
+        50
+       ]
+      }
+     ],
+     "constraints": [
+      {
+       "type": "coincident",
+       "a": "A.p1",
+       "b": "ORIGIN"
+      },
+      {
+       "type": "distance",
+       "a": "A.p1",
+       "b": "A.p2",
+       "value": 50
+      },
+      {
+       "type": "distance",
+       "a": "A.p2",
+       "b": "A.p3",
+       "value": 50
+      }
+     ],
+     "extrude": {
+      "depth": 700
+     },
+     "repeat": {
+      "count": 2,
+      "x": 1150
+     }
+    },
+    {
+     "plane": "XY",
+     "offset": 0,
+     "entities": [
+      {
+       "id": "B",
+       "type": "rectangle",
+       "p1": [
+        0,
+        550
+       ],
+       "p2": [
+        50,
+        600
+       ]
+      }
+     ],
+     "constraints": [
+      {
+       "type": "distance_x",
+       "a": "ORIGIN",
+       "b": "B.p1",
+       "value": 0
+      },
+      {
+       "type": "distance_y",
+       "a": "ORIGIN",
+       "b": "B.p1",
+       "value": 550
+      },
+      {
+       "type": "distance",
+       "a": "B.p1",
+       "b": "B.p2",
+       "value": 50
+      },
+      {
+       "type": "distance",
+       "a": "B.p2",
+       "b": "B.p3",
+       "value": 50
+      }
+     ],
+     "extrude": {
+      "depth": 700
+     },
+     "repeat": {
+      "count": 2,
+      "x": 1150
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "block_cross_hole",
+  "description": "Block 60 x 40 x 10 mm (x, y, z). Drill an 8 mm hole through the whole 40 mm length (along y), centred at x=30 and z=5.",
+  "expect": {
+   "bbox": [
+    60,
+    40,
+    10
+   ],
+   "volume": 21989.380701702532
+  },
+  "reference": {
+   "bodies": [
+    {
+     "plane": "XY",
+     "offset": 0,
+     "entities": [
+      {
+       "id": "B",
+       "type": "rectangle",
+       "p1": [
+        0,
+        0
+       ],
+       "p2": [
+        60,
+        40
+       ]
+      }
+     ],
+     "constraints": [
+      {
+       "type": "coincident",
+       "a": "B.p1",
+       "b": "ORIGIN"
+      },
+      {
+       "type": "distance",
+       "a": "B.p1",
+       "b": "B.p2",
+       "value": 60
+      },
+      {
+       "type": "distance",
+       "a": "B.p2",
+       "b": "B.p3",
+       "value": 40
+      }
+     ],
+     "extrude": {
+      "depth": 10
+     }
+    },
+    {
+     "plane": "XZ",
+     "offset": -1,
+     "entities": [
+      {
+       "id": "C",
+       "type": "circle",
+       "center": [
+        30,
+        5
+       ],
+       "r": 4
+      }
+     ],
+     "constraints": [
+      {
+       "type": "distance_x",
+       "a": "ORIGIN",
+       "b": "C.c",
+       "value": 30
+      },
+      {
+       "type": "distance_y",
+       "a": "ORIGIN",
+       "b": "C.c",
+       "value": 5
+      },
+      {
+       "type": "radius",
+       "a": "C",
+       "value": 4
+      }
+     ],
+     "extrude": {
+      "depth": 42,
+      "mode": "cut"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "shelf_unit",
+  "description": "Shelf unit: four horizontal boards 400 x 200 mm and 18 mm thick, the first on the ground and then every 300 mm upwards (z = 0, 300, 600, 900), and two side panels 18 mm thick, 200 mm deep and 918 mm high at the left and right ends (x = 0..18 and 382..400).",
+  "expect": {
+   "bbox": [
+    400,
+    200,
+    918
+   ],
+   "volume": 11851200
+  },
+  "reference": {
+   "bodies": [
+    {
+     "plane": "XY",
+     "offset": 0,
+     "entities": [
+      {
+       "id": "S",
+       "type": "rectangle",
+       "p1": [
+        0,
+        0
+       ],
+       "p2": [
+        400,
+        200
+       ]
+      }
+     ],
+     "constraints": [
+      {
+       "type": "coincident",
+       "a": "S.p1",
+       "b": "ORIGIN"
+      },
+      {
+       "type": "distance",
+       "a": "S.p1",
+       "b": "S.p2",
+       "value": 400
+      },
+      {
+       "type": "distance",
+       "a": "S.p2",
+       "b": "S.p3",
+       "value": 200
+      }
+     ],
+     "extrude": {
+      "depth": 18
+     },
+     "repeat": {
+      "count": 4,
+      "offset": 300
+     }
+    },
+    {
+     "plane": "YZ",
+     "offset": 0,
+     "entities": [
+      {
+       "id": "W",
+       "type": "rectangle",
+       "p1": [
+        0,
+        0
+       ],
+       "p2": [
+        200,
+        918
+       ]
+      }
+     ],
+     "constraints": [
+      {
+       "type": "coincident",
+       "a": "W.p1",
+       "b": "ORIGIN"
+      },
+      {
+       "type": "distance",
+       "a": "W.p1",
+       "b": "W.p2",
+       "value": 200
+      },
+      {
+       "type": "distance",
+       "a": "W.p2",
+       "b": "W.p3",
+       "value": 918
+      }
+     ],
+     "extrude": {
+      "depth": 18
+     },
+     "repeat": {
+      "count": 2,
+      "offset": 382
+     }
+    }
+   ]
+  }
+ }
+]

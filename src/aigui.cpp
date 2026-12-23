@@ -63,7 +63,7 @@ AiGuiState G;
 const char *KEY_ENDPOINT = "AiEndpoint", *KEY_API = "AiApi", *KEY_MODEL = "AiModel",
            *KEY_KEY = "AiApiKey", *KEY_TEMP = "AiTemperature", *KEY_RETRIES = "AiRetries",
            *KEY_PROMPT = "AiPrompt", *KEY_EDITMODE = "AiEditMode",
-           *KEY_PROMPTFILE = "AiPromptFile", *KEY_CONTEXT = "AiContext";
+           *KEY_PROMPTFILE = "AiPromptFile", *KEY_CONTEXT = "AiContext", *KEY_SCHEMA = "AiSchema";
 
 void Load() {
     if(G.loaded) return;
@@ -80,6 +80,7 @@ void Load() {
     G.editMode        = s->ThawInt(KEY_EDITMODE, 1) != 0;
     G.promptFile      = s->ThawString(KEY_PROMPTFILE, "");
     G.opt.contextTokens = (int)s->ThawInt(KEY_CONTEXT, 8192);
+    G.opt.schema = s->ThawInt(KEY_SCHEMA, 0) != 0 ? "on" : "off";
     if(G.opt.api != "ollama") G.opt.api = "openai";
 }
 
@@ -95,6 +96,7 @@ void Save() {
     s->FreezeInt(KEY_EDITMODE, G.editMode ? 1 : 0);
     s->FreezeString(KEY_PROMPTFILE, G.promptFile);
     s->FreezeInt(KEY_CONTEXT, (uint32_t)G.opt.contextTokens);
+    s->FreezeInt(KEY_SCHEMA, G.opt.schema == "on" ? 1 : 0);
 }
 
 bool Busy() { return G.job != nullptr; }
@@ -221,6 +223,11 @@ void ScreenTemperature(int, uint32_t) { Edit(TextWindow::Edit::AI_TEMPERATURE, s
 void ScreenContext(int, uint32_t)     { Edit(TextWindow::Edit::AI_CONTEXT, ssprintf("%d", G.opt.contextTokens)); }
 void ScreenRetries(int, uint32_t)     { Edit(TextWindow::Edit::AI_RETRIES, ssprintf("%d", G.opt.retries)); }
 void ScreenPrompt(int, uint32_t)      { Edit(TextWindow::Edit::AI_PROMPT, G.prompt, 3); }
+
+void ScreenToggleSchema(int, uint32_t) {
+    G.opt.schema = (G.opt.schema == "on") ? "off" : "on";
+    Save();
+}
 
 void ScreenToggleApi(int, uint32_t) {
     G.opt.api = (G.opt.api == "openai") ? "ollama" : "openai";
@@ -355,6 +362,8 @@ void TextWindow::ShowAiAssistant() {
     Printf(false, "%Ft context window %Fd%d tokens %Fl%Ll%f[change]%E", G.opt.contextTokens,
            &ScreenContext);
 
+    Printf(false, "%Ft force JSON schema %Fd%s %Fl%Ll%f[switch]%E", G.opt.schema == "on" ? "on" : "off",
+           &ScreenToggleSchema);
     Printf(false, "");
     Printf(false, "%Ft mode%E");
     Printf(false, "%Bd   %s %Fl%Ll%f[switch]%E",

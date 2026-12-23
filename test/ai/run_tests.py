@@ -1038,6 +1038,108 @@ class TestPieces(Work):
                 self.assertIn("2 bodies, solid ok", rep["report"])
 
 
+class TestPlanner(Work):
+    def body(self, plane="XY", *a, **k):
+        return TestPlanesAndBodies.body(self, plane, *a, **k)
+
+    def plan(self, steps):
+        return json.dumps({"steps": steps})
+
+    def test_steps_build_up_one_part(self):
+        top = self.body("XY", 100, 10, 80, 50, "T")
+        leg = self.body("XY", 0, 101, 10, 10, "L")
+        self.srv = FakeLLM([self.plan(["Add a top 80x50x10 at z=100..110", "Add a leg 10x10 from z=0..101"]),
+                            json.dumps(top), json.dumps({"patch": [{"op": "add_body", "body": leg}]})])
+        r = self.llm(extra=["--plan"], prompt="a small table")
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 3)
+        self.assertIn("a small table", self.srv.requests[0]["messages"][-1]["content"])
+        self.assertIn("Add a top", self.srv.requests[1]["messages"][-1]["content"])
+        # the second step sees the part built so far
+        self.assertIn('"depth":10', self.srv.requests[2]["messages"][-1]["content"])
+        self.assertAlmostEqual(self.report()["bbox"][2], 110, delta=0.01)
+        self.assertEqual(len(json.loads(self.sketch_of(self.f("o.slvs")))["bodies"]), 2)
+
+    def test_bad_plan_is_corrected(self):
+        self.srv = FakeLLM(["not json", self.plan(["one"]), json.dumps(self.body())])
+        r = self.llm(extra=["--plan", "--retries", "2"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertIn("rejected", self.srv.requests[1]["messages"][-1]["content"])
+
+    def test_failing_step_keeps_earlier_steps(self):
+        top = self.body("XY", 100, 10, 80, 50, "T")
+        self.srv = FakeLLM([self.plan(["a", "b"]), json.dumps(top), "{}", "{}"])
+        r = self.llm(extra=["--plan", "--retries", "1"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("step 2 of 2 failed", self.report()["report"])
+        self.assertTrue(os.path.exists(self.f("o.slvs")))
+        self.assertEqual(len(json.loads(self.sketch_of(self.f("o.slvs")))["bodies"]) if "bodies" in self.sketch_of(self.f("o.slvs")) else 1, 1)
+
+    def test_too_many_steps_refused(self):
+        self.srv = FakeLLM([self.plan(["s"] * 13)] * 3)
+        r = self.llm(extra=["--plan", "--retries", "1"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("planner gave no usable plan", self.report()["report"])
+
+    def test_planner_needs_room(self):
+        self.srv = FakeLLM([self.plan(["a"])])
+        r = self.llm(extra=["--plan", "--context", "600"])
+        self.assertNotEqual(r.returncode, 0); self.assertEqual(self.srv.requests, [])
+
+
+class TestSchemaAndExamples(Work):
+    def test_schema_off_by_default(self):
+        for api in ("openai", "ollama"):
+            self.srv = FakeLLM([PLATE])
+            self.llm(api=api)
+            q = self.srv.requests[0]
+            with self.subTest(api=api):
+                if api == "ollama": self.assertEqual(q["format"], "json")
+                else: self.assertEqual(q["response_format"], {"type": "json_object"})
+
+    def test_schema_on(self):
+        self.srv = FakeLLM([PLATE]); self.llm(api="openai", extra=["--schema", "on"])
+        rf = self.srv.requests[0]["response_format"]
+        self.assertEqual(rf["type"], "json_schema")
+        props = rf["json_schema"]["schema"]["properties"]
+        for k in ("entities", "constraints", "bodies", "patch", "extrude", "params"): self.assertIn(k, props)
+        self.assertEqual(props["patch"]["items"]["properties"]["op"]["enum"], ["add_body", "replace_body", "remove_body", "set"])
+        self.srv = FakeLLM([PLATE]); self.llm(api="ollama", extra=["--schema", "on"])
+        self.assertEqual(self.srv.requests[0]["format"]["type"], "object")
+
+    def test_schema_dropped_when_server_refuses(self):
+        self.srv = FakeLLM([PLATE], status=400, fail_first=1)
+        r = self.llm(api="openai", extra=["--schema", "on"])
+        self.assertEqual(r.returncode, 0, r.err)
+        self.assertIn("does not accept a JSON schema", r.err)
+        self.assertEqual(self.srv.requests[-1]["response_format"], {"type": "json_object"})
+
+    def test_planner_uses_the_steps_schema(self):
+        self.srv = FakeLLM([json.dumps({"steps": ["a"]}), PLATE])
+        self.llm(extra=["--plan", "--schema", "on"])
+        self.assertIn("steps", self.srv.requests[0]["response_format"]["json_schema"]["schema"]["properties"])
+
+    def test_examples_follow_the_request_on_small_contexts(self):
+        sysmsg = lambda: self.srv.requests[0]["messages"][0]["content"]
+        self.srv = FakeLLM([PLATE]); self.llm(extra=["--context", "12000", "--prompt-profile", "full"], prompt="a plate with 4 holes")
+        small = sysmsg()
+        self.assertIn("EXAMPLE 1", small); self.assertNotIn("EXAMPLE 2", small)
+        self.srv = FakeLLM([PLATE]); self.llm(extra=["--context", "12000", "--prompt-profile", "full"], prompt="a table with four legs")
+        self.assertIn("EXAMPLE 4", sysmsg()); self.assertNotIn("EXAMPLE 2", sysmsg())
+        self.assertLess(len(sysmsg()), len(small) + 3000)
+        self.srv = FakeLLM([PLATE]); self.llm(extra=["--context", "12000", "--prompt-profile", "full", "--examples", "all"], prompt="a plate")
+        for n in (1, 2, 3, 4): self.assertIn("EXAMPLE %d" % n, sysmsg())
+        self.srv = FakeLLM([PLATE]); self.llm(extra=["--context", "60000", "--prompt-profile", "full"], prompt="a plate")
+        self.assertIn("EXAMPLE 3", sysmsg())
+
+
+class TestBench(Work):
+    def test_benchmark_selftest(self):
+        r = subprocess.run([sys.executable, str(HERE / "bench.py"), CLI, "--selftest", "-j", "2"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("passed (100 %)", r.stdout)
+
+
 class TestEditorState(Work):
     STATE = '{"selected":["L2"],"view":{"name":"front","screen_right":"+X","screen_up":"+Z"}}'
 
@@ -1109,7 +1211,7 @@ class TestPromptFile(Work):
 
     def test_builtin_prompt_mentions_the_essentials(self):
         self.srv = FakeLLM([PLATE])
-        self.llm()
+        self.llm(extra=["--examples", "all"])
         s = self.srv.requests[0]["messages"][0]["content"]
         for word in ("current_sketch", "ORIGIN", "distance_x", "symmetric", "EXAMPLE 3", "counter-clockwise"):
             self.assertIn(word, s)

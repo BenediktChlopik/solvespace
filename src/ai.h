@@ -44,6 +44,12 @@ struct AiOptions {
     // JSON would take a big part of the context window), and the full JSON of only some bodies.
     std::string outline = "auto";   // "auto", "on" or "off"
     std::vector<int> detail;        // bodies to send in full (besides the selected ones)
+    // Ask the server to force the answer into a JSON schema (Ollama "format", OpenAI "json_schema").
+    // Off by default: not every server supports it. On a 400/422 answer it is dropped once.
+    std::string schema = "off";     // "off" or "on"
+    std::string schemaJson;         // internal: schema override (planner)
+    // Built-in full prompt: "auto" = only the examples that fit the request when the context is small.
+    std::string examples = "auto";  // "auto" or "all"
 };
 
 // A replacement system prompt plus worked examples (--prompt-file), as JSON:

@@ -343,6 +343,47 @@ private:
     int fd = -1;
 };
 
+// JSON schema for answers (--schema on). Deliberately loose: it fixes the shape (keys, types and
+// the operation names) so that a small model cannot produce broken structure, and leaves the
+// geometry rules to the builder.
+static std::string BodySchema() {
+    const char *num = "{\"anyOf\":[{\"type\":\"number\"},{\"type\":\"string\"}]}";
+    const char *pt = "{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"number\"},{\"type\":\"string\"}]},\"minItems\":2,\"maxItems\":2}";
+    std::string s = "{\"type\":\"object\",\"properties\":{";
+    s += "\"plane\":{\"type\":\"string\",\"enum\":[\"XY\",\"XZ\",\"YZ\"]},";
+    s += std::string("\"offset\":") + num + ",";
+    s += "\"repeat\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"},\"x\":" + std::string(num) +
+         ",\"y\":" + num + ",\"offset\":" + num + "}},";
+    s += "\"entities\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},"
+         "\"type\":{\"type\":\"string\",\"enum\":[\"line\",\"circle\",\"arc\",\"rectangle\"]},\"p1\":" + std::string(pt) +
+         ",\"p2\":" + pt + ",\"p3\":" + pt + ",\"p4\":" + pt + ",\"center\":" + pt + ",\"r\":" + num +
+         "},\"required\":[\"id\",\"type\"]}},";
+    s += "\"constraints\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},"
+         "\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"},\"c\":{\"type\":\"string\"},\"value\":" + std::string(num) +
+         "},\"required\":[\"type\"]}},";
+    s += "\"extrude\":{\"type\":\"object\",\"properties\":{\"depth\":" + std::string(num) +
+         ",\"symmetric\":{\"type\":\"boolean\"},\"mode\":{\"type\":\"string\",\"enum\":[\"add\",\"cut\"]}}}";
+    s += "}}";
+    return s;
+}
+
+static std::string PartSchema() {
+    std::string body = BodySchema();
+    // a part: one body's keys, or bodies, or a patch
+    std::string s = body.substr(0, body.size() - 2);   // without the closing "}}"
+    s += ",\"params\":{\"type\":\"object\"},\"allow_disconnected\":{\"type\":\"boolean\"},";
+    s += "\"bodies\":{\"type\":\"array\",\"items\":" + body + "},";
+    s += "\"patch\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\","
+         "\"enum\":[\"add_body\",\"replace_body\",\"remove_body\",\"set\"]},\"index\":{\"type\":\"integer\"},"
+         "\"path\":{\"type\":\"string\"},\"value\":{},\"body\":" + body + "},\"required\":[\"op\"]}}";
+    s += "}}";
+    return s;
+}
+
+static const char *STEPS_SCHEMA =
+    "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},"
+    "\"minItems\":1,\"maxItems\":12}},\"required\":[\"steps\"]}";
+
 bool LlmChatOnce(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::string *content,
                  std::string *err, const std::atomic<bool> *cancel = nullptr) {
     std::ostringstream b;
@@ -356,13 +397,18 @@ bool LlmChatOnce(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::st
     bool ollama = (opt.api != "openai");
     if(ollama) {
         // Without num_ctx Ollama silently cuts the prompt to its own default window.
-        b << ",\"format\":\"json\",\"options\":{\"temperature\":" << opt.temperature;
+        if(opt.schema == "on") b << ",\"format\":" << (opt.schemaJson.empty() ? PartSchema() : opt.schemaJson);
+        else b << ",\"format\":\"json\"";
+        b << ",\"options\":{\"temperature\":" << opt.temperature;
         if(opt.contextTokens > 0) b << ",\"num_ctx\":" << opt.contextTokens;
         if(opt.maxOutputTokens > 0) b << ",\"num_predict\":" << opt.maxOutputTokens;
         b << "}";
     } else {
-        b << ",\"temperature\":" << opt.temperature
-          << ",\"response_format\":{\"type\":\"json_object\"}";
+        b << ",\"temperature\":" << opt.temperature;
+        if(opt.schema == "on")
+            b << ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"cad_part\",\"schema\":"
+              << (opt.schemaJson.empty() ? PartSchema() : opt.schemaJson) << "}}";
+        else b << ",\"response_format\":{\"type\":\"json_object\"}";
         if(opt.maxOutputTokens > 0) b << ",\"max_tokens\":" << opt.maxOutputTokens;
     }
     b << "}";
@@ -2398,6 +2444,11 @@ bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string 
                 msgs = plan.msgs; attempt--;
                 continue;
             }
+            if(opt.schema == "on" && (err.find("HTTP 400") != std::string::npos || err.find("HTTP 422") != std::string::npos)) {
+                fprintf(stderr, "[ai] the server does not accept a JSON schema; going on without --schema\n");
+                opt.schema = "off"; attempt--;
+                continue;
+            }
             return fail("LLM error: " + err);
         }
         std::string json = ExtractJson(reply);
@@ -2425,10 +2476,105 @@ bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string 
     return false;
 }
 
+//-----------------------------------------------------------------------------
+// Planner: a big request is split into small steps; every step is one normal request
+// that edits the part built so far (so a small context window only ever holds one step).
+//-----------------------------------------------------------------------------
+static std::string BuildOutline(const std::string &currentJson, const AiOptions &opt);
+static int MessageTokens(const std::vector<AiChatMessage> &m);
+
+static const char *PLANNER_PROMPT = R"PLAN(You split a request for a 3D part into short building steps. The part is built from boxes and extruded 2D shapes on the planes XY, XZ and YZ (rectangles, circles, slots, plates, bars, holes cut through). Another model builds each step later, seeing only the part so far and that one step.
+
+Answer with JSON only: {"steps":["...","..."]}. 2 to 12 steps.
+- Every step is one sentence that is complete by itself: it names the shape, all sizes in mm and its exact place in world coordinates (x, y, z ranges), for example "Add a tabletop: box from x=0..1200, y=0..600, z=700..730".
+- Decide all sizes and positions yourself and keep them consistent between steps; parts that join must overlap by 1 mm.
+- Make the first step the biggest main body, then add features (legs, ribs, holes, cuts) one kind per step. Identical copies in a row (4 legs, 6 holes) are ONE step.
+- No explanations, no code fences.)PLAN";
+
+static bool ParseSteps(const std::string &reply, int maxSteps, std::vector<std::string> *steps, std::string *err) {
+    Json j; std::string pe;
+    if(!JsonParser(ExtractJson(reply)).Parse(&j, &pe) || j.t != Json::OBJ) { *err = "the plan is not a JSON object"; return false; }
+    const Json *st = j.Get("steps");
+    if(!st || st->t != Json::ARR || st->a.empty()) { *err = "the plan needs a non-empty \"steps\" array"; return false; }
+    if((int)st->a.size() > maxSteps) { *err = "the plan has more than " + std::to_string(maxSteps) + " steps; make fewer, bigger steps"; return false; }
+    for(const Json &x : st->a) {
+        if(x.t != Json::STR || x.s.empty() || x.s.size() > 600) { *err = "every step must be a text of 1 to 600 characters"; return false; }
+        steps->push_back(x.s);
+    }
+    return true;
+}
+
+bool AiRunPlanned(const std::string &prompt, const AiOptions &optIn, const std::string &outPath,
+                  const std::string &editFile) {
+    AiOptions opt = optIn;
+    auto fail = [&](const std::string &why) {
+        fprintf(stderr, "[ai] %s\n", why.c_str());
+        SetReport(Status::HARD, why, nullptr);
+        return false;
+    };
+    std::string existing;
+    if(!editFile.empty()) {
+        std::string cur;
+        if(!LoadForEdit(editFile, &cur)) return false;
+        AiOptions o2 = opt; o2.editorState.clear();
+        if(!cur.empty()) existing = BuildOutline(cur, o2);
+    }
+    std::vector<AiChatMessage> msgs = {
+        {"system", PLANNER_PROMPT},
+        {"user", "request: " + prompt + "\nexisting_part: " + (existing.empty() ? std::string("none") : existing)}};
+    int need = MessageTokens(msgs) + 1200;
+    if(opt.contextTokens > 0 && need > opt.contextTokens)
+        return fail(ssprintf("The planner request needs about %d tokens but the context window is %d (--context).", need, opt.contextTokens));
+    std::vector<std::string> steps;
+    AiOptions po = opt; po.maxOutputTokens = 1200; po.schemaJson = STEPS_SCHEMA;
+    std::string lastErr;
+    for(int attempt = 0; attempt <= opt.retries && steps.empty(); attempt++) {
+        std::string reply, err;
+        fprintf(stderr, "[ai] planning (attempt %d/%d) ...\n", attempt + 1, opt.retries + 1);
+        std::vector<ChatMsg> cm;
+        for(const AiChatMessage &m : msgs) cm.push_back({m.role, m.content});
+        if(!LlmChat(po, cm, &reply, &err, nullptr, [](const std::string &m) { fprintf(stderr, "[ai] %s\n", m.c_str()); }))
+        {
+            if(po.schema == "on" && (err.find("HTTP 400") != std::string::npos || err.find("HTTP 422") != std::string::npos)) {
+                fprintf(stderr, "[ai] the server does not accept a JSON schema; going on without --schema\n");
+                po.schema = "off"; opt.schema = "off"; attempt--;
+                continue;
+            }
+            return fail("LLM error while planning: " + err);
+        }
+        std::string e2;
+        if(!ParseSteps(reply, 12, &steps, &e2)) {
+            lastErr = e2; steps.clear();
+            msgs.resize(2);
+            msgs.push_back({"assistant", reply.size() < 1500 ? reply : std::string("(too long)")});
+            msgs.push_back({"user", "The plan was rejected: " + e2 + ". Answer with the corrected JSON only."});
+        }
+    }
+    if(steps.empty()) return fail("The planner gave no usable plan: " + lastErr);
+    fprintf(stderr, "[ai] plan: %d steps\n", (int)steps.size());
+    for(size_t i = 0; i < steps.size(); i++) fprintf(stderr, "[ai]   %d. %s\n", (int)i + 1, steps[i].c_str());
+
+    std::string from = editFile;
+    for(size_t i = 0; i < steps.size(); i++) {
+        fprintf(stderr, "[ai] step %d/%d\n", (int)i + 1, (int)steps.size());
+        AiOptions so = opt;
+        if(i > 0) so.editorState.clear();
+        std::string sp = steps[i];
+        bool ok = AiRun(sp, so, outPath, from);
+        if(!ok) {
+            AiReport r = AiLastReport();
+            return fail(ssprintf("step %d of %d failed (\"%s\"): %s", (int)i + 1, (int)steps.size(), steps[i].c_str(), r.text.c_str()) +
+                        (i > 0 ? ssprintf(" The first %d steps are saved in the output file.", (int)i) : std::string()));
+        }
+        from = outPath;
+    }
+    return true;
+}
+
 bool AiCommand(const std::vector<std::string> &args) {
     AiOptions opt;
     std::string prompt, out, fromJson, reportJson, editFile;
-    bool printSketch = false;
+    bool printSketch = false, planned = false;
     auto need = [&](size_t &i) -> const std::string & {
         static const std::string empty;
         if(i + 1 >= args.size()) { fprintf(stderr, "Missing value for %s\n", args[i].c_str()); return empty; }
@@ -2468,6 +2614,15 @@ bool AiCommand(const std::vector<std::string> &args) {
         else if(a == "--retry-delay") opt.retryDelayMs = std::max(1, atoi(need(i).c_str()));
         else if(a == "--edit") editFile = need(i);
         else if(a == "--print-sketch") printSketch = true;
+        else if(a == "--plan") planned = true;
+        else if(a == "--schema") {
+            opt.schema = need(i);
+            if(opt.schema != "on" && opt.schema != "off") { fprintf(stderr, "--schema: on or off.\n"); return false; }
+        }
+        else if(a == "--examples") {
+            opt.examples = need(i);
+            if(opt.examples != "auto" && opt.examples != "all") { fprintf(stderr, "--examples: auto or all.\n"); return false; }
+        }
         else { fprintf(stderr, "Unrecognized option '%s'.\n", a.c_str()); return false; }
     }
     if(printSketch) {
@@ -2499,7 +2654,7 @@ bool AiCommand(const std::vector<std::string> &args) {
             return false;
         }
     }
-    return finish(AiRun(prompt, opt, out, editFile));
+    return finish(planned ? AiRunPlanned(prompt, opt, out, editFile) : AiRun(prompt, opt, out, editFile));
 }
 
 //-----------------------------------------------------------------------------
@@ -2633,6 +2788,41 @@ static int OutputReserve(const AiOptions &opt, const std::string &currentSketch)
     return r;
 }
 
+// The built-in full prompt carries four worked examples (about 40 % of its size). With a small
+// context window only the ones that fit the request are kept.
+static std::string SelectExamples(const std::string &system, const std::string &description, bool editing, int keep) {
+    std::vector<size_t> pos;
+    for(size_t p = system.find("\nEXAMPLE "); p != std::string::npos; p = system.find("\nEXAMPLE ", p + 1)) pos.push_back(p);
+    if(pos.size() < 2) return system;
+    std::string low = description;
+    for(char &c : low) c = (char)tolower((unsigned char)c);
+    auto score = [&](std::initializer_list<const char *> words) {
+        int n = 0;
+        for(const char *w : words) if(low.find(w) != std::string::npos) n++;
+        return n;
+    };
+    // example 1: plate with holes, 2: slot with arcs, 3: edit, 4: L bracket (planes, bodies)
+    int sc[4] = {
+        score({"hole", "bohr", "plate", "platte", "rectangle", "rechteck", "circle", "kreis", "drill", "flange"}),
+        score({"slot", "arc", "round", "rund", "langloch", "bogen", "fillet", "oval", "curve"}),
+        editing ? 100 : 0,
+        score({"bracket", "winkel", "table", "tisch", "leg", "bein", "frame", "rahmen", "shelf", "regal", "stand",
+               "desk", "box", "3d", "plane", "xz", "yz", "bodies", "several", "wall", "pipe", "stack", "cut"}) };
+    if(!editing && sc[0] == 0 && sc[1] == 0 && sc[3] == 0) { sc[0] = 1; sc[3] = 1; }
+    std::vector<int> order = {0, 1, 2, 3};
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sc[a] > sc[b]; });
+    std::set<int> chosen;
+    for(int i : order) if((int)chosen.size() < keep && (sc[i] > 0)) chosen.insert(i);
+    if(chosen.empty()) chosen.insert(0);
+    std::string out = system.substr(0, pos[0]);
+    for(size_t k = 0; k < pos.size() && k < 4; k++) {
+        size_t end = k + 1 < pos.size() ? pos[k + 1] : system.size();
+        if(chosen.count((int)k)) out += system.substr(pos[k], end - pos[k]);
+    }
+    if(out.empty() || out.back() != '\n') out += "\n";
+    return out;
+}
+
 bool AiPlanMessages(const AiOptions &opt, const std::string &description,
                     const std::string &currentSketch, const AiPrompt *prompt, AiPlan *out,
                     std::string *err) {
@@ -2651,7 +2841,11 @@ bool AiPlanMessages(const AiOptions &opt, const std::string &description,
     if(prompt && !prompt->system.empty()) {
         cands.push_back({"custom", prompt->system});
     } else {
-        if(opt.profile != "compact") cands.push_back({"full", SYSTEM_PROMPT});
+        if(opt.profile != "compact") {
+            bool small = opt.examples == "auto" && opt.contextTokens > 0 && opt.contextTokens <= 16384;
+            cands.push_back({"full", small ? SelectExamples(SYSTEM_PROMPT, description, !currentSketch.empty(), 2)
+                                           : std::string(SYSTEM_PROMPT)});
+        }
         if(opt.profile != "full")    cands.push_back({"compact", SYSTEM_PROMPT_COMPACT});
     }
     int ctx = opt.contextTokens, reserve = OutputReserve(opt, outlined ? std::string() : currentSketch), needed = 0;
