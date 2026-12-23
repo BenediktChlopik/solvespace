@@ -23,6 +23,7 @@
 #include <set>
 #include <functional>
 #include <map>
+#include <tuple>
 #include <sstream>
 #include <thread>
 
@@ -491,7 +492,7 @@ HOW TO BUILD A GOOD SKETCH
 3D PARTS: PLANES AND BODIES
 - A sketch lies on a plane: "plane":"XY" (default: sketch x = X, y = Y, the extrusion goes towards +Z), "XZ" (x = X, y = Z, goes towards +Y) or "YZ" (x = Y, y = Z, goes towards +X). "offset" (mm, default 0) moves the plane along its extrusion axis, so an XY body with offset 40 and depth 5 fills Z = 40..45. ORIGIN is the point of the plane at that offset.
 - One extruded sketch is one body: put plane, offset, entities, constraints and extrude at the top level, as before.
-- A part made of several solids (a table, a bracket, a frame) is {"bodies":[ BODY, BODY, ... ]}, at most 48, each BODY exactly like the single sketch above (plane, offset, entities, constraints, extrude). Every body needs its "extrude". Each body has its own ids and its own ORIGIN. The bodies are united into one solid. Let touching bodies overlap by a little so that they join.
+- A part made of several solids (a table, a bracket, a frame) is {"bodies":[ BODY, BODY, ... ]}, at most 48, each BODY exactly like the single sketch above (plane, offset, entities, constraints, extrude). Every body needs its "extrude". Each body has its own ids and its own ORIGIN. The bodies are united into one solid. Let touching bodies overlap by a little so that they join. A body that touches nothing is reported as a separate piece; add "allow_disconnected":true at the top level only if loose pieces are wanted.
 - Work out the world position of every body first (which axis it extends along, from where to where), then choose plane, offset, sketch coordinates and depth.
 - Cut: "extrude":{"depth":d,"mode":"cut"} removes the body from everything before it (never the first body). Let a cut start about 1 mm outside the part and reach past the far side; a cut that starts or ends exactly in a face of the part is refused.
 - Parameters: {"params":{"W":60,"T":"W/10"}, ...} and then any number may be a string expression with + - * / ( ) and names (for example "depth":"T*2", "value":"W-10"). One name, one place to change.
@@ -621,7 +622,7 @@ Rules:
 - Position circles with distance_x and distance_y from a corner (negative from the right or top side), then give the diameter.
 - Add "extrude" only when a thickness or height is asked; symmetric:true goes half to each side.
 - Planes: "plane":"XY" (default; sketch x=X, y=Y, extrudes towards +Z), "XZ" (x=X, y=Z, towards +Y), "YZ" (x=Y, y=Z, towards +X); "offset" moves the plane along that axis (mm). ORIGIN is the plane's origin.
-- Several solids (table, bracket, frame): {"bodies":[BODY,...]} up to 48, each BODY = plane, offset, entities, constraints, extrude (required), own ids and ORIGIN; they are united. Work out each body's world position first; let touching bodies overlap slightly.
+- Several solids (table, bracket, frame): {"bodies":[BODY,...]} up to 48, each BODY = plane, offset, entities, constraints, extrude (required), own ids and ORIGIN; they are united (loose pieces are reported; "allow_disconnected":true allows them). Work out each body's world position first; let touching bodies overlap slightly.
 - Cut: "extrude":{"depth":d,"mode":"cut"} removes the body from the bodies before it (not allowed first); start it ~1 mm outside the part and reach past the far side, never exactly in a face.
 - "params":{"W":60} lets numbers be expressions: "depth":"W/10". "repeat":{"count":4,"x":50,"y":0,"offset":0} on a BODY makes shifted copies (no "fix" constraints).
 - Current_sketch {"outline":true,...} = big part, only a summary (i, plane, offset, extrude, box) plus "detail" bodies: answer {"patch":[{"op":"add_body","body":B},{"op":"replace_body","index":i,"body":B},{"op":"remove_body","index":i},{"op":"set","index":i,"path":"extrude.depth","value":12}]}; indices = outline "i", ops run in order.
@@ -1324,6 +1325,7 @@ static bool ExpandModel(const Json &root, Json *out, std::string *err) {
         if(list.size() > 1) {
             Json arr; arr.t = Json::ARR; arr.a = list;
             Json o; o.t = Json::OBJ; JSet(&o, "bodies", arr);
+            if(const Json *ad = out->Get("allow_disconnected")) JSet(&o, "allow_disconnected", *ad);
             *out = o;
         } else {
             *out = list[0];
@@ -1442,19 +1444,70 @@ static bool CurrentBodies(std::vector<Json> *bodies, std::string *err) {
     return true;
 }
 
+// Separate pieces of the finished solid (a body that touches nothing floats in the air).
+// Returns one "x0..x1 x y0..y1 x z0..z1" text per piece.
+static std::vector<std::string> SolidPieces() {
+    std::vector<std::string> res;
+    Group *last = nullptr;
+    for(hGroup hg : SK.groupOrder) {
+        Group *g = SK.GetGroup(hg);
+        if(g->type == Group::Type::EXTRUDE) last = g;
+    }
+    if(!last) return res;
+    SMesh mesh = {};
+    last->runningShell.TriangulateInto(&mesh);
+    std::map<std::tuple<long, long, long>, int> ids;
+    std::vector<int> parent;
+    std::vector<Vector> pos;
+    auto id = [&](const Vector &v) {
+        auto key = std::make_tuple(lround(v.x * 1e3), lround(v.y * 1e3), lround(v.z * 1e3));
+        auto it = ids.find(key);
+        if(it != ids.end()) return it->second;
+        int n = (int)parent.size();
+        ids[key] = n; parent.push_back(n); pos.push_back(v);
+        return n;
+    };
+    std::function<int(int)> find = [&](int x) { while(parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+    for(const STriangle &t : mesh.l) {
+        int a = id(t.a), b = id(t.b), c = id(t.c);
+        parent[find(a)] = find(b); parent[find(b)] = find(c);
+    }
+    std::map<int, std::pair<Vector, Vector>> box;
+    for(size_t i = 0; i < parent.size(); i++) {
+        int r = find((int)i);
+        auto it = box.find(r);
+        if(it == box.end()) box[r] = {pos[i], pos[i]};
+        else {
+            Vector &lo = it->second.first, &hi = it->second.second;
+            lo.x = std::min(lo.x, pos[i].x); lo.y = std::min(lo.y, pos[i].y); lo.z = std::min(lo.z, pos[i].z);
+            hi.x = std::max(hi.x, pos[i].x); hi.y = std::max(hi.y, pos[i].y); hi.z = std::max(hi.z, pos[i].z);
+        }
+    }
+    mesh.Clear();
+    char b[200];
+    for(auto &kv : box) {
+        snprintf(b, sizeof b, "x %s..%s, y %s..%s, z %s..%s", Num9(kv.second.first.x).c_str(), Num9(kv.second.second.x).c_str(),
+                 Num9(kv.second.first.y).c_str(), Num9(kv.second.second.y).c_str(),
+                 Num9(kv.second.first.z).c_str(), Num9(kv.second.second.z).c_str());
+        res.push_back(b);
+    }
+    return res;
+}
+
 Status Builder::Build(const Json &root, bool inPlace) {
     Json expanded;
     if(root.t == Json::OBJ && root.Get("patch")) {
         if(!inPlace) { report = "A \"patch\" changes an existing part; there is none, so answer with the complete part instead."; return Status::HARD; }
         for(size_t k = 0; k < root.keys.size(); k++)
-            if(root.keys[k] != "patch" && root.keys[k] != "params") {
-                report = "A patch answer may only contain \"patch\" (and \"params\"), not \"" + root.keys[k] + "\".";
+            if(root.keys[k] != "patch" && root.keys[k] != "params" && root.keys[k] != "allow_disconnected") {
+                report = "A patch answer may only contain \"patch\" (and \"params\", \"allow_disconnected\"), not \"" + root.keys[k] + "\".";
                 return Status::HARD;
             }
         std::vector<Json> bodies;
         if(!CurrentBodies(&bodies, &report) || !ApplyPatch(root, &bodies, &report)) return Status::HARD;
         Json model; model.t = Json::OBJ;
         if(const Json *ps = root.Get("params")) JSet(&model, "params", *ps);
+        if(const Json *ad = root.Get("allow_disconnected")) JSet(&model, "allow_disconnected", *ad);
         Json arr; arr.t = Json::ARR; arr.a = bodies;
         JSet(&model, "bodies", arr);
         if(!ExpandModel(model, &expanded, &report)) return Status::HARD;
@@ -1760,6 +1813,8 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
     } else {
         bodies.push_back(&root);
     }
+    bool allowDisconnected = false;
+    if(const Json *ad = root.Get("allow_disconnected")) allowDisconnected = ad->t == Json::BOOL && ad->b;
     bool needsFresh = multi;
     for(const Json *b : bodies) {
         int ax; double off; std::string why;
@@ -1845,6 +1900,18 @@ Status Builder::BuildImpl(const Json &root, bool inPlace) {
         }
         if(bs == Status::SOFT) { st = Status::SOFT; soft += (soft.empty() ? "" : "\n") + prefix + msg; }
         else lastOk = msg;
+    }
+    if(multi && st == Status::OK && !allowDisconnected) {
+        std::vector<std::string> pieces = SolidPieces();
+        if(pieces.size() > 1) {
+            std::string m = "The part falls apart into " + std::to_string(pieces.size()) +
+                            " separate pieces (a body floats in the air or only touches along an edge):";
+            for(size_t k = 0; k < pieces.size() && k < 6; k++) m += "\n- piece " + std::to_string(k + 1) + ": " + pieces[k];
+            m += "\nMove the bodies so that they overlap (by about 1 mm), or put \"allow_disconnected\":true at the top level "
+                 "if separate pieces are wanted.";
+            report = m;
+            return Status::SOFT;
+        }
     }
     if(st == Status::OK) {
         report = multi ? std::to_string(bodies.size()) + " bodies, " + lastOk : lastOk;
@@ -2168,7 +2235,9 @@ bool Exporter::Export() {
     }
     state = EditorState(used);
     if(parts.size() == 1) { json = parts[0]; return true; }
-    json = "{\"bodies\":[";
+    json = "{";
+    if(SolidPieces().size() > 1) json += "\"allow_disconnected\":true,";   // keeps a rebuild free of warnings
+    json += "\"bodies\":[";
     for(size_t i = 0; i < parts.size(); i++) json += (i ? "," : "") + parts[i];
     json += "]}";
     return true;

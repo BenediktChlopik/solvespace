@@ -43,8 +43,12 @@ class Work(unittest.TestCase):
     def f(self, name):
         return str(self.td / name)
 
-    def build(self, js, name="m", base=None, text=None):
-        """Build JSON (dict or text) from file; returns (completed process, report dict or None)."""
+    def build(self, js, name="m", base=None, text=None, strict=False):
+        """Build JSON (dict or text) from file; returns (completed process, report dict or None).
+        Many tests place bodies without caring whether they touch: unless strict, such parts are
+        marked allow_disconnected."""
+        if isinstance(js, dict) and "bodies" in js and not strict and "allow_disconnected" not in js:
+            js = {"allow_disconnected": True, **js}
         (self.td / f"{name}.json").write_text(text if text is not None else json.dumps(js))
         args = ["--from-json", self.f(f"{name}.json"), "-o", self.f(f"{name}.slvs"), "--report-json", self.f(f"{name}.rep")]
         if base:
@@ -747,7 +751,7 @@ class TestPlanesAndBodies(Work):
         self.assertNotEqual(r.returncode, 0)
 
     def test_llm_can_answer_with_bodies(self):
-        self.srv = FakeLLM([json.dumps({"bodies": [self.body("XY", ident="A"), self.body("YZ", 70, ident="B")]})])
+        self.srv = FakeLLM([json.dumps({"allow_disconnected": True, "bodies": [self.body("XY", ident="A"), self.body("YZ", 70, ident="B")]})])
         r = self.llm()
         self.assertEqual(r.returncode, 0, r.err)
         self.assertEqual(self.report()["status"], "ok")
@@ -788,7 +792,7 @@ class TestParamsAndRepeat(Work):
 
     def test_repeat_makes_bodies(self):
         b = self.body(w=10, h=10, depth=5)
-        b["repeat"] = {"count": 4, "x": 30}
+        b["repeat"] = {"count": 4, "x": 30}; b["allow_disconnected"] = True
         r, rep = self.build(b)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("4 bodies", rep["report"])
@@ -1011,6 +1015,27 @@ class TestOutline(Work):
         self.assertEqual(r.returncode, 0, r.err)
         self.assertIn("index", self.srv.requests[1]["messages"][-1]["content"])
         self.assertEqual(len(json.loads(self.sketch_of(self.f("o.slvs")))["bodies"]), 3)
+
+
+class TestPieces(Work):
+    def body(self, plane="XY", *a, **k):
+        return TestPlanesAndBodies.body(self, plane, *a, **k)
+
+    def test_floating_body_is_reported(self):
+        r, rep = self.build({"bodies": [self.body("XY", 0, 5, 20, 20, "A"), self.body("XY", 50, 5, 20, 20, "B")]}, strict=True)
+        self.assertEqual(r.returncode, 0)    # soft: the file is still written
+        self.assertIn("2 separate pieces", rep["report"]); self.assertIn("piece 2", rep["report"])
+        self.assertEqual(rep["status"], "incomplete")
+
+    def test_allow_disconnected(self):
+        r, rep = self.build({"allow_disconnected": True, "bodies": [self.body("XY", 0, 5, 20, 20, "A"), self.body("XY", 50, 5, 20, 20, "B")]})
+        self.assertEqual(r.returncode, 0); self.assertIn("2 bodies, solid ok", rep["report"])
+
+    def test_overlapping_and_stacked_are_one_piece(self):
+        for off in (4, 5, 2):
+            with self.subTest(off=off):
+                r, rep = self.build({"bodies": [self.body("XY", 0, 5, 20, 20, "A"), self.body("XY", off, 5, 10, 10, "B")]}, strict=True)
+                self.assertIn("2 bodies, solid ok", rep["report"])
 
 
 class TestEditorState(Work):
