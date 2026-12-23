@@ -1,0 +1,37 @@
+name: Sync with upstream SolveSpace
+
+# Keeps this fork up to date: merges solvespace/solvespace (master) into the default branch every
+# night, runs the AI tests on the result and pushes only when they pass. Conflicts and failing
+# tests open an issue instead of changing anything. Run it by hand from the Actions tab.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    # not in the upstream repository itself
+    if: github.repository != 'solvespace/solvespace'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Optional secret SYNC_TOKEN (a personal access token with the "workflow" scope) lets the job
+          # also push merges that change upstream workflow files. Without it the default token is used.
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Merge upstream, test, push
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          AI_CI_INSTALL_DEPS: "1"
+        run: bash .github/scripts/sync-upstream.sh

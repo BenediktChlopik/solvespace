@@ -1,0 +1,20 @@
+name: AI tests
+
+on:
+  push:
+    branches: [master, ai-assistant, "sync/**"]
+    paths: ["src/ai*", "src/platform/entrycli.cpp", "src/CMakeLists.txt", "test/ai/**", ".github/scripts/**", ".github/workflows/ai-tests.yml"]
+  pull_request:
+    paths: ["src/ai*", "src/platform/entrycli.cpp", "src/CMakeLists.txt", "test/ai/**", ".github/scripts/**"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the CLI and run the AI tests
+        env:
+          AI_CI_INSTALL_DEPS: "1"
+        run: bash .github/scripts/ai-build-and-test.sh
