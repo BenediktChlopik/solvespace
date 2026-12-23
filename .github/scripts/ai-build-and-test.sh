@@ -13,7 +13,7 @@ if [ "${AI_CI_INSTALL_DEPS:-0}" = "1" ]; then
         libfontconfig1-dev libgl-dev libglu-dev libspnav-dev libeigen3-dev
 fi
 
-git submodule update --init --recursive || {
+[ "${AI_CI_SKIP_SUBMODULES:-0}" = "1" ] || git submodule update --init --recursive || {
     # Some submodule hosts are occasionally unreachable; the tool only needs the ones below.
     git submodule update --init extlib/libdxfrw extlib/mimalloc extlib/libpng extlib/zlib extlib/cairo extlib/freetype extlib/pixman extlib/eigen
 }
