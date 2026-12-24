@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,7 @@ struct AiOptions {
     int         parallel = 8;          // most simultaneous requests of one run
     std::string parallelSteps = "on";  // --plan: ask for all steps at once, then build them in order
     std::string prefetched;            // internal: reply to use as the first answer (parallel steps)
+    double      repeatPenalty = 0;     // > 0: asks the server to avoid repeating itself (set by the loop guard)
     std::string editorState;   // JSON object, sent as an "editor_state:" line (empty: none)
     // Large parts: send a short outline of the bodies instead of the whole JSON ("auto" = when the
     // JSON would take a big part of the context window), and the full JSON of only some bodies.
@@ -136,6 +138,29 @@ bool AiLooksLikeContextOverflow(const std::string &err);
 
 // Replaces any earlier correction round: the conversation never grows beyond
 // [first `keep` messages] + the last answer + the correction, which keeps it small.
+// Anti-loop help for the correction rounds and the review loop, shared by the command line and the
+// GUI. It spots the usual loops: the same rejected answer again, the same error again, an answer
+// that repeats itself until it is cut off, and a review that goes A -> B -> A or changes nothing.
+class AiLoopGuard {
+public:
+    // The answer without spacing and key order differences; the key for "same answer".
+    static std::string Canon(const std::string &answer);
+    // The answer repeats one piece of text over and over (a degenerate generation).
+    static bool LooksLooped(const std::string &answer);
+    // A rejected answer: returns a hint to add to the rejection (empty when nothing is wrong) and
+    // makes the next try different (higher temperature, repeat penalty in *opt).
+    std::string OnRejected(const std::string &answer, const std::string &report, AiOptions *opt);
+    // True when the sketch state was seen before in this run (also: "nothing changed"); remembers it.
+    bool SeenState(const std::string &sketchJson);
+    // Further rounds are pointless: the same answer came three times, or it looped twice.
+    bool GiveUp() const { return repeats_ >= 2 || loops_ >= 2; }
+    const std::string &Why() const { return why_; }
+private:
+    std::set<std::string> answers_, states_;
+    std::string lastReport_, why_;
+    int sameReport_ = 0, repeats_ = 0, loops_ = 0;
+};
+
 void AiAddCorrection(std::vector<AiChatMessage> *msgs, size_t keep, const std::string &reply,
                      const std::string &report, const AiOptions &opt);
 

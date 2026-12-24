@@ -489,7 +489,10 @@ class TestSmallContextAndManyAgents(Work):
 
     def test_correction_history_does_not_grow(self):
         js = json.loads(PLATE); js["constraints"] = js["constraints"][:3]
-        self.srv = FakeLLM([json.dumps(js)] * 4 + [PLATE])
+        soft = []
+        for i in range(4):                       # different each time: the same answer would count as a loop
+            j2 = json.loads(json.dumps(js)); j2["extrude"]["depth"] = 5 + i; soft.append(json.dumps(j2))
+        self.srv = FakeLLM(soft + [PLATE])
         r = self.chat([], retries="5")
         self.assertEqual(r.returncode, 0, r.err)
         counts = [len(q["messages"]) for q in self.srv.requests]
@@ -1335,7 +1338,7 @@ class TestParallel(Work):
         self.assertEqual(len(self.srv.requests), 3)
         self.assertEqual(self.srv.max_inflight, 3)
         self.assertEqual(self.report()["bbox"], [80, 50, 5])
-        self.assertIn("2 answers built ok", r.err)
+        self.assertIn("1 answers built ok", r.err)          # the two identical answers are built once
 
     def test_samples_use_different_temperatures(self):
         self.srv = FakeLLM([PLATE])
@@ -1435,6 +1438,89 @@ class TestParallel(Work):
 
     def test_bad_flag_values(self):
         self.assertNotEqual(ai(["-p", "x", "-o", "y", "--parallel-steps", "maybe"]).returncode, 0)
+
+
+class TestLoopGuard(Work):
+    """The usual loops end early: same answer again, endless repetition, review going back and forth."""
+    BAD = json.dumps({"entities": [{"id": "L1", "type": "line", "p1": [0, 0]}]})
+
+    def body(self, plane="XY", *a, **k):
+        return TestPlanesAndBodies.body(self, plane, *a, **k)
+
+    def last(self, req):
+        return req["messages"][-1]["content"]
+
+    def test_same_rejected_answer_stops_after_three_tries(self):
+        self.srv = FakeLLM([self.BAD])
+        r = self.llm(retries=6)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.srv.requests), 3)
+        self.assertIn("loop detected", r.err)
+        self.assertIn("exactly this answer before", self.last(self.srv.requests[2]))
+        self.assertGreater(self.srv.requests[2]["temperature"], self.srv.requests[0]["temperature"])
+        self.assertIn("frequency_penalty", self.srv.requests[2])
+
+    def test_a_different_answer_each_time_is_not_a_loop(self):
+        bads = [json.dumps({"entities": [{"id": "L%d" % i, "type": "line", "p1": [0, 0]}]}) for i in range(4)]
+        self.srv = FakeLLM(bads)
+        r = self.llm(retries=3)
+        self.assertEqual(len(self.srv.requests), 4)
+        self.assertNotIn("loop detected", r.err)
+
+    def test_same_error_again_gets_a_hint(self):
+        bads = [json.dumps({"entities": [{"id": "L%d" % i, "type": "line", "p1": [0, 0]}]}) for i in range(3)] + [PLATE]
+        self.srv = FakeLLM(bads)
+        r = self.llm(retries=3); self.assertEqual(r.returncode, 0, r.err)
+        self.assertIn("different approach", self.last(self.srv.requests[2]))
+
+    def test_endless_repetition_is_recognised_and_not_echoed(self):
+        looped = '{"entities":[' + '{"id":"L","type":"line"},' * 60
+        self.assertTrue(len(looped) > 400)
+        self.srv = FakeLLM([looped, PLATE])
+        r = self.llm(retries=2); self.assertEqual(r.returncode, 0, r.err)
+        msgs = self.srv.requests[1]["messages"]
+        self.assertIn("repeated itself", msgs[-1]["content"])
+        self.assertIn("omitted", msgs[-2]["content"])
+        self.assertLess(sum(len(m["content"]) for m in msgs), sum(len(m["content"]) for m in self.srv.requests[0]["messages"]) + 600)
+
+    def test_identical_samples_are_built_once(self):
+        self.srv = FakeLLM([PLATE])
+        r = self.llm(extra=["--samples", "3"]); self.assertEqual(r.returncode, 0, r.err)
+        self.assertIn("1 answers built ok", r.err)
+
+    def test_review_going_back_and_forth_stops(self):
+        other = json.dumps(self.body(w=60, h=50))
+        self.srv = FakeLLM([PLATE, other, PLATE, other, PLATE, other])
+        r = self.llm(extra=["--review", "4"]); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 3)
+        self.assertIn("loop detected", r.err)
+        self.assertEqual(self.report()["bbox"], [80, 50, 5])
+
+    def test_review_that_changes_nothing_stops(self):
+        self.srv = FakeLLM([PLATE])
+        r = self.llm(extra=["--review", "4"]); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 2)
+        self.assertIn("loop detected", r.err)
+
+    def test_a_review_that_keeps_improving_is_not_stopped(self):
+        b1, b2 = json.dumps(self.body(w=60, h=50)), json.dumps(self.body(w=70, h=50))
+        self.srv = FakeLLM([PLATE, b1, b2, json.dumps({"satisfied": True})])
+        r = self.llm(extra=["--review", "4"]); self.assertEqual(r.returncode, 0, r.err)
+        self.assertEqual(len(self.srv.requests), 4)
+        self.assertNotIn("loop detected", r.err)
+
+    def test_duplicate_plan_steps_are_removed(self):
+        top = self.body("XY", 100, 10, 80, 50, "T")
+        steps = ["Add a top 80x50x10 at z=100..110", "  add a TOP 80x50x10 at z=100..110 "]
+        self.srv = FakeLLM([json.dumps({"steps": steps + ["Add a second thing"]}), json.dumps(top)])
+        r = self.llm(extra=["--plan", "--parallel-steps", "off"], prompt="x")
+        self.assertIn("1 duplicate step(s) removed", r.err)
+
+    def test_same_plan_again_gives_up(self):
+        self.srv = FakeLLM([json.dumps({"steps": []})])
+        r = self.llm(extra=["--plan"], retries=6, prompt="x")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertLessEqual(len(self.srv.requests), 3)
 
 
 class TestEditorState(Work):

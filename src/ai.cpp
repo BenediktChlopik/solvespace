@@ -416,11 +416,13 @@ bool LlmChatOnce(const AiOptions &opt, const std::vector<ChatMsg> &msgs, std::st
         if(opt.schema == "on") b << ",\"format\":" << (opt.schemaJson.empty() ? PartSchema() : opt.schemaJson);
         else b << ",\"format\":\"json\"";
         b << ",\"options\":{\"temperature\":" << opt.temperature;
+        if(opt.repeatPenalty > 0) b << ",\"repeat_penalty\":" << opt.repeatPenalty;
         if(opt.contextTokens > 0) b << ",\"num_ctx\":" << opt.contextTokens;
         if(opt.maxOutputTokens > 0) b << ",\"num_predict\":" << opt.maxOutputTokens;
         b << "}";
     } else {
         b << ",\"temperature\":" << opt.temperature;
+        if(opt.repeatPenalty > 0) b << ",\"frequency_penalty\":" << std::min(2.0, (opt.repeatPenalty - 1.0) * 2.5);
         if(opt.schema == "on")
             b << ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"cad_part\",\"schema\":"
               << (opt.schemaJson.empty() ? PartSchema() : opt.schemaJson) << "}}";
@@ -2649,6 +2651,7 @@ bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string 
     std::vector<AiChatMessage> msgs = plan.msgs;
     const size_t keep = msgs.size();      // the request itself; corrections are re-added after it
     std::string softJson;
+    AiLoopGuard guard;
 
     for(int attempt = 0; attempt <= opt.retries; attempt++) {
         std::string err;
@@ -2715,9 +2718,11 @@ bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string 
         // built again when it was not the last.
         struct Cand { std::string reply, json, report; Status st = Status::HARD; bool built = false; };
         std::vector<Cand> cands;
+        std::set<std::string> sameAsker;                 // identical samples are built once
         int builtCount = 0, lastBuilt = -1;
         for(const std::string &r : replies) {
             if(opt.reviewing && IsSatisfiedImpl(r, &satNote)) { satisfied++; continue; }
+            if(replies.size() > 1 && !sameAsker.insert(AiLoopGuard::Canon(r)).second) continue;
             Cand c; c.reply = r; c.json = ExtractJson(r);
             if(editing && fromPrefetch) c.json = WrapAsPatch(c.json);
             std::string unused;
@@ -2760,6 +2765,12 @@ bool AiRun(const std::string &prompt, const AiOptions &optIn, const std::string 
             return Save(outPath);
         }
         if(st == Status::SOFT) softJson = win.json;
+        std::string hint = guard.OnRejected(win.reply, report, &opt);
+        if(guard.GiveUp()) {
+            fprintf(stderr, "[ai] loop detected: %s; no more rounds.\n", guard.Why().c_str());
+            break;
+        }
+        if(!hint.empty()) { fprintf(stderr, "[ai] loop guard: %s\n", hint.c_str()); report += "\n" + hint; }
         AiAddCorrection(&msgs, keep, win.reply, report, opt);
     }
     if(!softJson.empty()) {
@@ -2833,6 +2844,7 @@ bool AiRunPlanned(const std::string &prompt, const AiOptions &optIn, const std::
     std::vector<std::string> steps;
     AiOptions po = opt; po.maxOutputTokens = planOut; po.schemaJson = STEPS_SCHEMA;
     std::string lastErr;
+    AiLoopGuard planGuard;
     for(int attempt = 0; attempt <= opt.retries && steps.empty(); attempt++) {
         std::string reply, err;
         fprintf(stderr, "[ai] planning (attempt %d/%d) ...\n", attempt + 1, opt.retries + 1);
@@ -2852,10 +2864,22 @@ bool AiRunPlanned(const std::string &prompt, const AiOptions &optIn, const std::
             lastErr = e2; steps.clear();
             msgs.resize(2);
             msgs.push_back({"assistant", reply.size() < 1500 ? reply : std::string("(too long)")});
-            msgs.push_back({"user", "The plan was rejected: " + e2 + ". Answer with the corrected JSON only."});
+            std::string hint = planGuard.OnRejected(reply, e2, &po);
+            if(planGuard.GiveUp()) { lastErr = e2 + " (" + planGuard.Why() + ")"; break; }
+            msgs.push_back({"user", "The plan was rejected: " + e2 + ". " + hint + " Answer with the corrected JSON only."});
         }
     }
     if(steps.empty()) return fail("The planner gave no usable plan: " + lastErr);
+    {   // the same step twice would build the same body twice
+        std::vector<std::string> uniq; std::set<std::string> seen;
+        for(const std::string &st : steps) {
+            std::string k;
+            for(char c : st) if(!isspace((unsigned char)c)) k += (char)tolower((unsigned char)c);
+            if(seen.insert(k).second) uniq.push_back(st);
+        }
+        if(uniq.size() != steps.size()) fprintf(stderr, "[ai] plan: %d duplicate step(s) removed\n", (int)(steps.size() - uniq.size()));
+        steps = uniq;
+    }
     fprintf(stderr, "[ai] plan: %d steps\n", (int)steps.size());
     for(size_t i = 0; i < steps.size(); i++) fprintf(stderr, "[ai]   %d. %s\n", (int)i + 1, steps[i].c_str());
 
@@ -2917,6 +2941,8 @@ static bool AiRunReviewed(const std::string &prompt, const AiOptions &opt, const
                           const std::string &editFile, bool planned) {
     bool ok = planned ? AiRunPlanned(prompt, opt, outPath, editFile) : AiRun(prompt, opt, outPath, editFile);
     if(!ok || opt.review <= 0) return ok;
+    AiLoopGuard loops;                         // a review that goes back to an earlier result is a loop
+    { std::string st, why; if(AiExportSketch(&st, &why)) loops.SeenState(st); }
     for(int i = 1; i <= opt.review; i++) {
         AiOptions o = opt;
         o.reviewing = true; o.editorState.clear();
@@ -2930,6 +2956,11 @@ static bool AiRunReviewed(const std::string &prompt, const AiOptions &opt, const
             return true;
         }
         if(g_reviewSatisfied) return true;
+        std::string st, why;
+        if(AiExportSketch(&st, &why) && loops.SeenState(st)) {
+            fprintf(stderr, "[ai] loop detected: the review went back to an earlier result (or changed nothing); stopping.\n");
+            return true;
+        }
     }
     fprintf(stderr, "[ai] review: no more rounds; keeping the latest result.\n");
     return true;
@@ -3289,6 +3320,59 @@ bool AiPlanMessages(const AiOptions &opt, const std::string &description,
     return false;
 }
 
+std::string AiLoopGuard::Canon(const std::string &answer) {
+    std::string t = ExtractJson(answer);
+    Json j; std::string e;
+    if(JsonParser(t).Parse(&j, &e)) return JsonDump(j);
+    std::string r;
+    for(char c : t) if(!isspace((unsigned char)c)) r += c;
+    return r;
+}
+
+bool AiLoopGuard::LooksLooped(const std::string &a) {
+    const size_t n = a.size();
+    if(n < 400) return false;
+    // The end of the answer is one piece of 6..200 characters written at least 5 times in a row.
+    for(size_t L = 6; L <= 200; L++) {
+        if(n < L * 5) break;
+        bool same = true;
+        for(size_t k = 1; k < 5 && same; k++)
+            same = a.compare(n - L * (k + 1), L, a, n - L, L) == 0;
+        if(same) return true;
+    }
+    return false;
+}
+
+std::string AiLoopGuard::OnRejected(const std::string &answer, const std::string &report, AiOptions *opt) {
+    std::string hint;
+    bool again = !answers_.insert(Canon(answer)).second;
+    bool looped = LooksLooped(answer);
+    bool sameErr = !lastReport_.empty() && lastReport_ == report;
+    lastReport_ = report;
+    if(looped) {
+        loops_++;
+        hint = "Your answer repeated itself and was cut off. Send a much shorter answer without repeating anything.";
+        why_ = "the model's answer repeats itself";
+    } else if(again) {
+        repeats_++;
+        hint = "You sent exactly this answer before and it was rejected for the same reason. Do not send it again: "
+               "change what the message points to, or take another approach (simpler sketch, fewer constraints).";
+        why_ = "the model keeps sending the same rejected answer";
+    } else if(sameErr) {
+        hint = "The same problem came up again. Try a different approach this time.";
+    }
+    if(!hint.empty()) {
+        // The next try must differ: a bit more randomness and a penalty for repeating.
+        opt->temperature = std::min(1.0, opt->temperature + 0.2);
+        opt->repeatPenalty = 1.15;
+    }
+    return hint;
+}
+
+bool AiLoopGuard::SeenState(const std::string &sketchJson) {
+    return !states_.insert(Canon(sketchJson)).second;
+}
+
 void AiAddCorrection(std::vector<AiChatMessage> *msgs, size_t keep, const std::string &reply,
                      const std::string &report, const AiOptions &opt) {
     // Only the newest rejected answer is kept (older rounds are dropped), and it is shrunk to what
@@ -3301,8 +3385,8 @@ void AiAddCorrection(std::vector<AiChatMessage> *msgs, size_t keep, const std::s
     const int outRoom = std::max(256, opt.maxOutputTokens);
     int used = MessageTokens(*msgs) + AiEstimateTokens(rep) + 40;
     int room = ctx - used - outRoom;
-    bool echo = ctx <= 0 || AiEstimateTokens(reply) < room;
-    msgs->push_back({"assistant", echo ? reply : std::string("(previous answer omitted, it was too long)")});
+    bool echo = (ctx <= 0 || AiEstimateTokens(reply) < room) && !AiLoopGuard::LooksLooped(reply);
+    msgs->push_back({"assistant", echo ? reply : std::string("(previous answer omitted, it was too long or repeated itself)")});
     msgs->push_back({"user", "The previous answer was rejected:\n" + rep +
                              "\nReturn the corrected JSON answer only."});
     // Still too big (tiny window): shorten the report once more, to the first line.

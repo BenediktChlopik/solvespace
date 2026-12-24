@@ -54,6 +54,9 @@ struct AiGuiState {
     struct ChatEntry { bool user; bool ok; std::string text; };
     std::vector<ChatEntry> chat;
     bool showSettings = false;
+    AiLoopGuard guard;                 // anti-loop help for the corrections and the review
+    double runTemperature = -1;        // raised by the guard for this request only (the setting stays)
+    double runRepeatPenalty = 0;
     int reviewRound = 0;               // the model looks at its result, up to opt.review times
     bool reviewing = false;            // the running request is such a look
     std::vector<std::string> reviewImages;
@@ -186,6 +189,8 @@ void StartChat() {
     job->kind = Job::CHAT;
     job->opt  = G.opt;
     job->opt.maxOutputTokens = G.plan.outputTokens;
+    if(G.runTemperature >= 0) job->opt.temperature = G.runTemperature;
+    job->opt.repeatPenalty = G.runRepeatPenalty;
     if(G.reviewing) { job->opt.reviewing = true; job->opt.reviewImages = G.reviewImages; }
     job->msgs = G.msgs;
     if(G.reviewing)
@@ -206,6 +211,11 @@ bool StartReview() {
     o.reviewText.clear(); o.reviewImages.clear();
     if(!AiInspect(o, &o.reviewText, &o.reviewImages, &ierr)) return false;
     if(!AiExportSketch(&cur, &why)) return false;
+    // A result that was seen before (the model went A -> B -> A, or changed nothing) ends the review.
+    if(G.guard.SeenState(cur) && G.reviewRound > 0) {
+        ChatAdd(false, "review stopped: the model went back to an earlier result or changed nothing");
+        return false;
+    }
     AiPlan p; std::string perr;
     if(!AiPlanMessages(o, G.sent, cur, nullptr, &p, &perr)) return false;
     G.reviewRound++;
@@ -336,6 +346,19 @@ void AiGuiPoll() {
     } else if(G.attempt < Retries()) {
         G.attempt++;
         AiOptions o = G.opt; o.maxOutputTokens = G.plan.outputTokens;
+        if(G.runTemperature >= 0) o.temperature = G.runTemperature;
+        o.repeatPenalty = G.runRepeatPenalty;
+        std::string hint = G.guard.OnRejected(job->reply, report, &o);
+        G.runTemperature = o.temperature; G.runRepeatPenalty = o.repeatPenalty;
+        if(G.guard.GiveUp()) {
+            G.status = (G.reviewing ? "review stopped, the result stays as it is: " : "stopped, ") +
+                       G.guard.Why() + ": " + report;
+            G.reviewing = false;
+            ChatAdd(false, G.status, false);
+            Refresh();
+            return;
+        }
+        if(!hint.empty()) report += "\n" + hint;
         AiAddCorrection(&G.msgs, G.keepMsgs, job->reply, report, o);
         StartChat();
     } else {
@@ -452,6 +475,8 @@ void ScreenGenerate(int, uint32_t) {
     G.attempt  = 0;
     G.reviewRound = 0;
     G.reviewing = false;
+    G.guard = AiLoopGuard();
+    G.runTemperature = -1; G.runRepeatPenalty = 0;
     StartChat();
 }
 

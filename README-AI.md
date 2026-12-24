@@ -127,6 +127,16 @@ The model never has to write a whole big part in one answer:
   must accept images) a rendered picture is sent as well, always the isometric view (CLI and GUI;
   the GUI renders it off-screen and leaves your own view alone). The model answers `{"satisfied": true}` or a correction (full JSON or patch).
   The loop ends when it is satisfied or after n rounds; a round that fails keeps the last good result.
+* **Loop guard:** the usual loops end early instead of burning all rounds. The same rejected answer
+  again (also with different spacing or key order) gets the hint "you sent this before", the
+  temperature goes up by 0.2 and a repeat penalty is sent (`repeat_penalty` / `frequency_penalty`);
+  the third identical answer stops the run ("loop detected"; an incomplete result found earlier is
+  still kept). The same error with a different answer gets a "try another approach" hint. An answer
+  that repeats one piece of text until it is cut off is recognised, not echoed back (saves the
+  context) and answered with "send a much shorter answer". A review that goes back to an earlier
+  result (A -> B -> A) or changes nothing stops. Identical samples are built once, duplicate plan
+  steps are removed and a planner that sends the same plan again gives up. Works in the GUI too (the
+  raised temperature only applies to that request, the setting stays).
 * **Parallel connections (`--samples n`):** the same request goes out n times at once (the first at the
   normal temperature, the others a bit higher). Every answer is built; the best one wins (complete
   before incomplete before failed, then arrival order), so one bad sample costs nothing. In the
@@ -180,7 +190,7 @@ published numbers.
 ## Tests
 
 ```sh
-python3 test/ai/run_tests.py build/bin/solvespace-cli             # 150 tests, no model needed
+python3 test/ai/run_tests.py build/bin/solvespace-cli             # 160 tests, no model needed
 python3 test/ai/check_prompt_examples.py build/bin/solvespace-cli # prompt examples really build
 python3 test/ai/fake_llm.py --port 11500 --reply good.json        # fake model for the GUI
 ```
