@@ -273,9 +273,11 @@ if(ENABLE_GUI)
     endif()
 
     # Picture of the part for the AI review loop (needs cairo for off-screen drawing).
-    if(NOT USE_QT_GUI OR USE_GTK4_GUI)
+    # Only the GUI program has it (registered in platform/entrygui.cpp), never the core library, which
+    # the command line tool links as well.
+    if(NOT USE_QT_GUI)
         target_sources(solvespace PRIVATE aigui_render.cpp render/rendercairo.cpp)
-        target_compile_definitions(solvespace-core PRIVATE AI_HAVE_CAIRO)   # aigui.cpp lives in the core library
+        target_compile_definitions(solvespace PRIVATE AI_HAVE_CAIRO)
     endif()
 
     add_dependencies(solvespace

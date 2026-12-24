@@ -10,11 +10,18 @@
 
 using namespace SolveSpace;
 
+#if defined(AI_HAVE_CAIRO)
+namespace SolveSpace { void AiGuiRegisterRender(); }
+#endif
+
 int main(int argc, char** argv) {
     std::vector<std::string> args = Platform::InitGui(argc, argv);
 
     Platform::Open3DConnexion();
     SS.Init();
+#if defined(AI_HAVE_CAIRO)
+    AiGuiRegisterRender();   // isometric picture for the AI review loop
+#endif
 
     if(args.size() >= 2) {
         if(args.size() > 2) {

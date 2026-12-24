@@ -553,15 +553,8 @@ void Wrap(const std::string &text, size_t W, std::vector<std::string> *out) {
 
 } // namespace
 
-#ifdef AI_HAVE_CAIRO
-void AiGuiRegisterRender();
-#endif
-
 void TextWindow::ShowAiAssistant() {
     Load();
-#ifdef AI_HAVE_CAIRO
-    AiGuiRegisterRender();   // isometric picture for the review loop
-#endif
     if(G.opt.model.empty() && G.chat.empty()) G.showSettings = true;   // first start: set up the server
     if(!G.showSettings) { ShowAiChat(); return; }
     Printf(false, "%Fd%Ll%f[< back to the chat]%E", &ScreenChatView);
